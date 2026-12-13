@@ -685,7 +685,15 @@ def _extract_groww_expiry_dates(oc_json):
     """Extract all expiry dates from a Groww option chain JSON payload."""
     candidates = []
     oc = oc_json.get("optionChain", {}) if isinstance(oc_json, dict) else {}
-    for container in (oc_json, oc, oc.get("expiryDetailsDto", {}), oc.get("expiryDetails", {})):
+    containers = (
+        oc_json,
+        oc_json.get("expiryDetailsDto", {}) if isinstance(oc_json, dict) else {},
+        oc_json.get("expiryDetails", {}) if isinstance(oc_json, dict) else {},
+        oc,
+        oc.get("expiryDetailsDto", {}) if isinstance(oc, dict) else {},
+        oc.get("expiryDetails", {}) if isinstance(oc, dict) else {},
+    )
+    for container in containers:
         if not isinstance(container, dict):
             continue
         for key in ("expiryDates", "expiries", "allExpiries", "expiryList"):
@@ -707,39 +715,67 @@ def _sum_groww_oi(oc_json):
     total_ce = 0
     total_pe = 0
     for row in chains:
-        total_ce += int(row.get("callOption", {}).get("openInterest", 0) or 0)
-        total_pe += int(row.get("putOption", {}).get("openInterest", 0) or 0)
+        total_ce += int((row.get("callOption") or {}).get("openInterest", 0) or 0)
+        total_pe += int((row.get("putOption") or {}).get("openInterest", 0) or 0)
     return total_ce, total_pe
 
 
-def _fetch_groww_oc(symbol, expiry_iso=None):
+def _fetch_groww_oc_with_err(symbol, expiry_iso=None):
     groww_sym = GROWW_SYMBOL_MAP.get(symbol.upper(), symbol.lower())
-    exp_param = expiry_iso if expiry_iso else "latest"
-    url = f"https://groww.in/v1/api/option_chain_service/v1/option_chain/{groww_sym}?expiry={exp_param}"
-    headers = {"User-Agent": "Mozilla/5.0"}
-    try:
-        res = requests.get(url, headers=headers, timeout=10)
-        if res.status_code == 200:
-            return res.json()
-    except Exception:
-        pass
-    return None
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://groww.in/",
+    }
+    if expiry_iso and expiry_iso != "latest":
+        urls = [
+            f"https://groww.in/v1/api/option_chain_service/v1/option_chain/derivatives/{groww_sym}?expiry={expiry_iso}",
+            f"https://groww.in/v1/api/option_chain_service/v1/option_chain/{groww_sym}?expiry={expiry_iso}",
+        ]
+    else:
+        urls = [
+            f"https://groww.in/v1/api/option_chain_service/v1/option_chain/{groww_sym}?expiry=latest",
+        ]
+
+    last_err = None
+    for url in urls:
+        try:
+            res = requests.get(url, headers=headers, timeout=10)
+            if res.status_code == 200:
+                data = res.json()
+                chains = data.get("optionChain", {}).get("optionChains", [])
+                if chains:
+                    return data, None
+                last_err = "Empty optionChains"
+            else:
+                last_err = f"HTTP {res.status_code}"
+        except Exception as e:
+            last_err = str(e)
+    return None, last_err
+
+
+def _fetch_groww_oc(symbol, expiry_iso=None):
+    data, _ = _fetch_groww_oc_with_err(symbol, expiry_iso=expiry_iso)
+    return data
 
 
 def _fetch_nse_all_expiries_oi(symbol):
-    """Fallback: query NSE option-chain-indices once and aggregate OI per expiry."""
+    """Query NSE v3 option-chain endpoints for current_week, next_week, and current_month."""
     try:
         sess = _get_nse_session()
-        url = f"https://www.nseindia.com/api/option-chain-indices?symbol={symbol.upper()}"
-        res = sess.get(url, timeout=10)
+        info_url = f"https://www.nseindia.com/api/option-chain-contract-info?symbol={symbol.upper()}"
+        res = sess.get(info_url, timeout=10)
         if res.status_code in (401, 403):
             sess = _get_nse_session(force_refresh=True)
-            res = sess.get(url, timeout=10)
+            res = sess.get(info_url, timeout=10)
         if res.status_code != 200:
             return {}
-        payload = res.json()
-        records = payload.get("records", {})
-        raw_expiries = records.get("expiryDates", [])
+
+        raw_expiries = (res.json() or {}).get("expiryDates", [])
         date_to_raw = {}
         for raw_exp in raw_expiries:
             d = _parse_date_flexible(raw_exp)
@@ -747,21 +783,43 @@ def _fetch_nse_all_expiries_oi(symbol):
                 date_to_raw[d] = raw_exp
 
         selected = _select_three_expiries(list(date_to_raw.keys()))
+        needed_raws = {
+            date_to_raw[d]
+            for d in selected.values()
+            if d is not None and d in date_to_raw
+        }
+
         totals_by_raw = {}
-        for item in records.get("data", []):
-            exp_str = item.get("expiryDate")
-            if not exp_str:
+        for raw_exp in sorted(needed_raws):
+            v3_url = (
+                f"https://www.nseindia.com/api/option-chain-v3"
+                f"?type=Indices&symbol={symbol.upper()}&expiry={raw_exp}"
+            )
+            r_v3 = sess.get(v3_url, timeout=10)
+            if r_v3.status_code != 200 or not r_v3.text:
                 continue
-            bucket = totals_by_raw.setdefault(exp_str, [0, 0])
-            bucket[0] += int((item.get("CE") or {}).get("openInterest", 0) or 0)
-            bucket[1] += int((item.get("PE") or {}).get("openInterest", 0) or 0)
+            payload = r_v3.json() or {}
+            records = payload.get("records", {})
+            ce_oi = 0
+            pe_oi = 0
+            for item in records.get("data", []):
+                ce_oi += int((item.get("CE") or {}).get("openInterest", 0) or 0)
+                pe_oi += int((item.get("PE") or {}).get("openInterest", 0) or 0)
+            if ce_oi == 0 and pe_oi == 0:
+                filtered = payload.get("filtered", {})
+                ce_oi = int(round(float((filtered.get("CE") or {}).get("totOI", 0) or 0)))
+                pe_oi = int(round(float((filtered.get("PE") or {}).get("totOI", 0) or 0)))
+            if ce_oi > 0 or pe_oi > 0:
+                totals_by_raw[raw_exp] = (ce_oi, pe_oi)
 
         out = {}
         for exp_type, exp_date in selected.items():
             if not exp_date:
                 continue
             raw_exp = date_to_raw.get(exp_date)
-            ce_oi, pe_oi = totals_by_raw.get(raw_exp, (0, 0))
+            if raw_exp not in totals_by_raw:
+                continue
+            ce_oi, pe_oi = totals_by_raw[raw_exp]
             pcr = round(pe_oi / ce_oi, 4) if ce_oi > 0 else 0.0
             out[exp_type] = {
                 "expiry_date": exp_date.strftime("%Y-%m-%d"),
@@ -778,7 +836,15 @@ def _fetch_nse_all_expiries_oi(symbol):
 def _extract_groww_active_expiry(oc_json):
     """Return the active expiry date represented by a Groww option chain response."""
     oc = oc_json.get("optionChain", {}) if isinstance(oc_json, dict) else {}
-    for container in (oc.get("expiryDetailsDto", {}), oc.get("expiryDetails", {}), oc, oc_json):
+    containers = (
+        oc_json.get("expiryDetailsDto", {}) if isinstance(oc_json, dict) else {},
+        oc_json.get("expiryDetails", {}) if isinstance(oc_json, dict) else {},
+        oc.get("expiryDetailsDto", {}) if isinstance(oc, dict) else {},
+        oc.get("expiryDetails", {}) if isinstance(oc, dict) else {},
+        oc,
+        oc_json,
+    )
+    for container in containers:
         if not isinstance(container, dict):
             continue
         for key in ("currentExpiry", "expiryDate"):
@@ -794,15 +860,17 @@ def fetch_multi_expiry_oi(symbol):
       - current_week
       - next_week
       - current_month
-    Prefers NSE option-chain-indices (which returns all expiries accurately in one call),
-    and falls back to Groww per-expiry queries when NSE is unavailable.
+    Prefers NSE v3 option-chain endpoints, and falls back to Groww derivatives
+    per-expiry queries when NSE is unavailable (e.g. on cloud IPs).
     """
     nse_data = _fetch_nse_all_expiries_oi(symbol)
     if nse_data and any((v.get("total_ce_oi", 0) > 0 or v.get("total_pe_oi", 0) > 0) for v in nse_data.values()):
         return nse_data
 
-    latest_json = _fetch_groww_oc(symbol)
+    latest_json, latest_err = _fetch_groww_oc_with_err(symbol)
     if not latest_json:
+        with COLLECTOR_STATE_LOCK:
+            COLLECTOR_STATE["last_fetch_status"] = f"Groww latest failed ({symbol}): {latest_err}"
         return {}
 
     exp_dates = _extract_groww_expiry_dates(latest_json)
@@ -824,22 +892,30 @@ def fetch_multi_expiry_oi(symbol):
     ce0, pe0 = _sum_groww_oi(latest_json)
     cache_by_iso[first_iso] = (ce0, pe0)
 
-    needed_isos = {
-        d.strftime("%Y-%m-%d")
-        for d in selected.values()
-        if d is not None and d.strftime("%Y-%m-%d") not in cache_by_iso
-    }
+    needed_isos = sorted(
+        {
+            d.strftime("%Y-%m-%d")
+            for d in selected.values()
+            if d is not None and d.strftime("%Y-%m-%d") not in cache_by_iso
+        }
+    )
 
-    if needed_isos:
-        with ThreadPoolExecutor(max_workers=len(needed_isos)) as pool:
-            futs = {pool.submit(_fetch_groww_oc, symbol, iso): iso for iso in needed_isos}
-            for fut in as_completed(futs):
-                iso = futs[fut]
-                res_json = fut.result()
-                if res_json:
-                    active_exp = _extract_groww_active_expiry(res_json)
-                    if active_exp is None or active_exp.strftime("%Y-%m-%d") == iso:
-                        cache_by_iso[iso] = _sum_groww_oi(res_json)
+    debug_notes = []
+    for iso in needed_isos:
+        time.sleep(0.2)
+        res_json, err = _fetch_groww_oc_with_err(symbol, iso)
+        if not res_json:
+            debug_notes.append(f"{iso}: {err}")
+            continue
+        active_exp = _extract_groww_active_expiry(res_json)
+        if active_exp is None or active_exp.strftime("%Y-%m-%d") == iso:
+            cache_by_iso[iso] = _sum_groww_oi(res_json)
+        else:
+            debug_notes.append(f"{iso}: got {active_exp.strftime('%Y-%m-%d')}")
+
+    if debug_notes:
+        with COLLECTOR_STATE_LOCK:
+            COLLECTOR_STATE["last_fetch_status"] = f"{symbol} Groww partial: " + "; ".join(debug_notes)
 
     result = {}
     for exp_type, exp_date in selected.items():
@@ -1787,7 +1863,15 @@ def run_streamlit_ui():
         if data_mode == "Live Data":
             # Ensure immediate snapshot exists on first load before background thread finishes cycle 1
             existing_cw = fetch_from_sqlite_historical(symbol, target_date, expiry_type="current_week")
-            if not existing_cw and (is_market_open()[0] or bypass_market_hours):
+            existing_nw = fetch_from_sqlite_historical(symbol, target_date, expiry_type="next_week")
+            existing_cm = fetch_from_sqlite_historical(symbol, target_date, expiry_type="current_month")
+            checked_keys = st.session_state.setdefault("_initial_oi_checked", set())
+            check_key = f"{symbol}:{target_date}"
+            needs_initial = (not existing_cw) or (
+                check_key not in checked_keys and (not existing_nw or not existing_cm)
+            )
+            if needs_initial and (is_market_open()[0] or bypass_market_hours):
+                checked_keys.add(check_key)
                 with st.spinner(f"Fetching initial multi-expiry OI snapshot for {symbol}..."):
                     spot_val = get_live_stock_quote(symbol).get("ltp", 0.0)
                     exp_data = fetch_multi_expiry_oi(symbol)

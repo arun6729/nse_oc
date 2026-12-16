@@ -225,11 +225,29 @@ COLLECTOR_STATE = {
     "cycles": 0,
 }
 COLLECTOR_STATE_LOCK = threading.Lock()
+RUNTIME_SECRETS = {}
+RUNTIME_SECRETS_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
 # Secrets & Configuration Helpers
 # ---------------------------------------------------------------------------
+def _format_toml_value(val):
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    escaped = (
+        str(val)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
 def _load_toml_secrets():
     """Load secrets.toml (or secret.toml fallback) as a dict."""
     alt_path = os.path.join(BASE_DIR, ".streamlit", "secret.toml")
@@ -266,37 +284,165 @@ def _load_toml_secrets():
         return {}
 
 
-def _save_toml_section(section_name, kv_dict):
-    """Write or update a [section] block inside .streamlit/secrets.toml."""
+def _save_setting_sqlite(section_name, kv_dict):
+    """Persist configuration key/values in local SQLite as a fallback when secrets.toml is read-only."""
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_FILE, timeout=15)
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    section TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (section, key)
+                );
+                """
+            )
+            for k, v in kv_dict.items():
+                cursor.execute(
+                    """
+                    INSERT INTO app_settings (section, key, value, updated_at)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(section, key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (str(section_name), str(k), str(v)),
+                )
+            conn.commit()
+            conn.close()
+        return True
+    except Exception:
+        return False
+
+
+def _load_setting_sqlite(section_name):
+    """Load configuration key/values for a section from SQLite app_settings."""
+    if not os.path.exists(DB_FILE):
+        return {}
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_FILE, timeout=15)
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT key, value FROM app_settings WHERE section = ?",
+                (str(section_name),),
+            )
+            rows = cursor.fetchall()
+            conn.close()
+        return {str(k): str(v) for k, v in rows}
+    except Exception:
+        return {}
+
+
+def _delete_setting_sqlite(section_name):
+    """Remove SQLite override for a section after secrets.toml has been written."""
+    if not os.path.exists(DB_FILE):
+        return
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_FILE, timeout=15)
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM app_settings WHERE section = ?", (str(section_name),))
+            conn.commit()
+            conn.close()
+    except Exception:
+        pass
+
+
+def _save_config_section(section_name, kv_dict):
+    """
+    Save config section to runtime memory/session, .streamlit/secrets.toml (when writable),
+    or SQLite fallback (when deployed on a read-only web host such as Streamlit Cloud).
+    Returns (ok: bool, target: str, message: str).
+    """
+    clean_kv = {str(k): str(v) for k, v in kv_dict.items()}
+    with RUNTIME_SECRETS_LOCK:
+        RUNTIME_SECRETS.setdefault(section_name, {}).update(clean_kv)
+    try:
+        ss_rt = st.session_state.setdefault("_runtime_secrets", {})
+        ss_rt.setdefault(section_name, {}).update(clean_kv)
+    except Exception:
+        pass
+
+    toml_err = None
     try:
         existing = _load_toml_secrets()
         existing.setdefault(section_name, {})
-        existing[section_name].update(kv_dict)
+        if not isinstance(existing[section_name], dict):
+            existing[section_name] = {}
+        existing[section_name].update(clean_kv)
         lines_out = []
         for sec, vals in existing.items():
             if not isinstance(vals, dict):
                 continue
             lines_out.append(f"[{sec}]\n")
             for k, v in vals.items():
-                escaped = str(v).replace("\\", "\\\\").replace('"', '\\"')
-                lines_out.append(f'{k} = "{escaped}"\n')
+                lines_out.append(f"{k} = {_format_toml_value(v)}\n")
             lines_out.append("\n")
         os.makedirs(os.path.dirname(SECRETS_PATH), exist_ok=True)
         with open(SECRETS_PATH, "w", encoding="utf-8") as f:
             f.writelines(lines_out)
-        return True
-    except Exception:
-        return False
+        try:
+            if hasattr(st, "secrets") and hasattr(st.secrets, "_reset"):
+                st.secrets._reset()
+        except Exception:
+            pass
+        _delete_setting_sqlite(section_name)
+        return True, "secrets.toml", "Saved to `.streamlit/secrets.toml`!"
+    except Exception as exc:
+        toml_err = exc
+
+    if _save_setting_sqlite(section_name, clean_kv):
+        return (
+            True,
+            "sqlite",
+            f"Saved for this live deployment (`.streamlit/secrets.toml` is read-only here: {type(toml_err).__name__}). "
+            f"To persist across cloud restarts, also add `[{section_name}]` in App Settings → Secrets.",
+        )
+
+    return (
+        True,
+        "memory",
+        f"Activated in live server memory (disk storage is read-only: {type(toml_err).__name__}). "
+        f"Add `[{section_name}]` in App Settings → Secrets to persist across restarts.",
+    )
+
+
+def _save_toml_section(section_name, kv_dict):
+    """Write or update a [section] block inside .streamlit/secrets.toml with runtime/DB fallback."""
+    ok, _, _ = _save_config_section(section_name, kv_dict)
+    return ok
 
 
 def _read_secret_section(section_name):
-    """Read a config section safely from st.secrets (when active) or secrets.toml."""
+    """Read a config section safely from st.secrets, secrets.toml, SQLite fallback, and runtime state."""
+    merged = {}
     try:
         if hasattr(st, "secrets") and section_name in st.secrets:
-            return dict(st.secrets[section_name])
+            merged.update(dict(st.secrets[section_name]))
     except Exception:
         pass
-    return dict(_load_toml_secrets().get(section_name, {}))
+    file_sec = _load_toml_secrets().get(section_name, {})
+    if isinstance(file_sec, dict):
+        merged.update(file_sec)
+    db_sec = _load_setting_sqlite(section_name)
+    if db_sec:
+        merged.update(db_sec)
+    with RUNTIME_SECRETS_LOCK:
+        rt_sec = dict(RUNTIME_SECRETS.get(section_name, {}))
+    if rt_sec:
+        merged.update(rt_sec)
+    try:
+        ss_sec = st.session_state.get("_runtime_secrets", {}).get(section_name, {})
+        if isinstance(ss_sec, dict):
+            merged.update(ss_sec)
+    except Exception:
+        pass
+    return merged
 
 
 def get_supabase_secrets():
@@ -459,6 +605,17 @@ def init_sqlite_db():
             """
             CREATE INDEX IF NOT EXISTS idx_mcx_options_lookup
             ON mcx_options_data (commodity, date, time);
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                section TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (section, key)
+            );
             """
         )
         conn.commit()
@@ -2329,7 +2486,7 @@ def run_streamlit_ui():
             )
             in_sync_tf = st.selectbox("Sheet interval", options=tf_sync_opts, index=default_sync_idx)
             if st.button("Save Google Sheet config", icon=":material/save:", width="stretch"):
-                ok = _save_toml_section(
+                ok, _, save_msg = _save_config_section(
                     "google_sheets",
                     {
                         "spreadsheet_id": in_sheet_id.strip(),
@@ -2338,10 +2495,14 @@ def run_streamlit_ui():
                         "sync_timeframe": in_sync_tf,
                     },
                 )
-                if ok:
-                    st.success("Saved to `.streamlit/secrets.toml`!")
+                st.session_state["_gsheet_save_feedback"] = (ok, save_msg)
+                st.rerun()
+            gs_fb = st.session_state.pop("_gsheet_save_feedback", None)
+            if gs_fb:
+                if gs_fb[0]:
+                    st.success(gs_fb[1])
                 else:
-                    st.error("Failed to save configuration.")
+                    st.error(gs_fb[1])
 
         force_gsheet_sync = st.checkbox(
             "Force sync outside 09:30–15:00",
@@ -2376,16 +2537,22 @@ def run_streamlit_ui():
             )
             if st.button("Save Dhan MCX config", icon=":material/save:", width="stretch"):
                 if in_dhan_cid.strip() and in_dhan_tok.strip():
-                    ok = _save_toml_section(
+                    ok, target, save_msg = _save_config_section(
                         "dhan",
                         {"client_id": in_dhan_cid.strip(), "access_token": in_dhan_tok.strip()},
                     )
-                    if ok:
-                        st.success("Saved Dhan credentials to `.streamlit/secrets.toml`!")
-                    else:
-                        st.error("Failed to save Dhan credentials.")
+                    if ok and target == "secrets.toml":
+                        save_msg = "Saved Dhan credentials to `.streamlit/secrets.toml`!"
+                    st.session_state["_dhan_save_feedback"] = (ok, save_msg)
+                    st.rerun()
                 else:
                     st.warning("Enter both Client ID and Access Token.")
+            dhan_fb = st.session_state.pop("_dhan_save_feedback", None)
+            if dhan_fb:
+                if dhan_fb[0]:
+                    st.success(dhan_fb[1])
+                else:
+                    st.error(dhan_fb[1])
 
         st.markdown("---")
         st.header("Database storage", icon=":material/database:")

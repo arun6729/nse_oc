@@ -1524,7 +1524,7 @@ def _fetch_dhan_mcx_option_chain(fut_sec_id, expiry_iso, dhan_cfg):
     """Query DhanHQ v2 Option Chain API for an MCX commodity futures underlying."""
     if not dhan_cfg or not fut_sec_id or not expiry_iso:
         return None, "Dhan credentials or contract ID missing"
-    url = "https://api.v2.dhan.co/v2/optionchain"
+    url = "https://api.dhan.co/v2/optionchain"
     headers = {
         "Content-Type": "application/json",
         "client-id": dhan_cfg["client_id"],
@@ -1538,7 +1538,14 @@ def _fetch_dhan_mcx_option_chain(fut_sec_id, expiry_iso, dhan_cfg):
     try:
         res = requests.post(url, headers=headers, json=payload, timeout=12)
         if res.status_code != 200:
-            return None, f"Dhan HTTP {res.status_code}"
+            err_detail = ""
+            try:
+                err_json = res.json() or {}
+                err_detail = err_json.get("errorMessage") or err_json.get("message") or ""
+            except Exception:
+                err_detail = (res.text or "").strip()[:120]
+            suffix = f": {err_detail}" if err_detail else ""
+            return None, f"Dhan HTTP {res.status_code}{suffix}"
         body = res.json() or {}
         data = body.get("data") or body
         oc_map = data.get("oc") or {}

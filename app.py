@@ -45,6 +45,15 @@ NSE_HOLIDAYS_2026 = {
     "2026-11-10", "2026-11-24", "2026-12-25",
 }
 
+# PROVISIONAL: NSE had not published its 2027 circular when this was added.
+# Verify every date against the official NSE holiday list and correct as needed.
+NSE_HOLIDAYS_2027 = {
+    "2027-01-26", "2027-03-10", "2027-03-22", "2027-03-26", "2027-04-14",
+    "2027-04-15", "2027-04-19", "2027-05-17", "2027-06-16", "2027-10-29",
+}
+
+NSE_HOLIDAYS = NSE_HOLIDAYS_2026 | NSE_HOLIDAYS_2027
+
 TRACKED_INDICES = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
 
 EXPIRY_TYPES = [
@@ -68,16 +77,20 @@ GROWW_CASH_MAP = {
     "MIDCPNIFTY": "MIDCPNIFTY",
 }
 
+# Fallback weights (%) from the NSE Indices NIFTY 50 factsheet, used if the live NSE call fails
+NIFTY_WEIGHTS_AS_OF = "30-Nov-2026"
+NIFTY_FALLBACK_WEIGHTS = {
+    "HDFCBANK": 11.09, "ICICIBANK": 9.99, "RELIANCE": 7.65, "BHARTIARTL": 5.40,
+    "LT": 4.07, "SBIN": 3.98, "INFY": 3.46,
+}
+STOCK_DISPLAY_NAMES = {
+    "HDFCBANK": "HDFC Bank", "ICICIBANK": "ICICI Bank", "RELIANCE": "Reliance",
+    "BHARTIARTL": "Bharti Airtel", "LT": "L&T", "SBIN": "SBI", "INFY": "Infosys",
+    "AXISBANK": "Axis Bank", "KOTAKBANK": "Kotak Bank",
+}
+
 INDEX_TOP_7_MAP = {
-    "NIFTY": [
-        ("HDFC Bank", "HDFCBANK"),
-        ("Reliance", "RELIANCE"),
-        ("ICICI Bank", "ICICIBANK"),
-        ("Bharti Airtel", "BHARTIARTL"),
-        ("Infosys", "INFY"),
-        ("L&T", "LT"),
-        ("TCS", "TCS"),
-    ],
+    "NIFTY": [(STOCK_DISPLAY_NAMES[c], c) for c in NIFTY_FALLBACK_WEIGHTS],
     "BANKNIFTY": [
         ("HDFC Bank", "HDFCBANK"),
         ("ICICI Bank", "ICICIBANK"),
@@ -494,7 +507,7 @@ def is_market_open(now_ist=None):
     now = now_ist or datetime.now(IST)
     if now.weekday() >= 5:
         return False, "Market is closed on weekends (Mon-Fri active)."
-    if now.strftime("%Y-%m-%d") in NSE_HOLIDAYS_2026:
+    if now.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
         return False, "Market is closed today (NSE Holiday)."
     current_time = now.time()
     if not (dtime(9, 0) <= current_time <= dtime(15, 30)):
@@ -507,7 +520,7 @@ def is_mcx_market_open(now_ist=None):
     now = now_ist or datetime.now(IST)
     if now.weekday() >= 5:
         return False, "MCX is closed on weekends (Mon-Fri active)."
-    if now.strftime("%Y-%m-%d") in NSE_HOLIDAYS_2026:
+    if now.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
         return False, "MCX is closed today (Exchange Holiday)."
     current_time = now.time()
     if not (dtime(9, 0) <= current_time <= dtime(23, 55)):
@@ -520,7 +533,7 @@ def is_gsheet_sync_window(now_ist=None):
     now = now_ist or datetime.now(IST)
     if now.weekday() >= 5:
         return False, "Weekend (Mon-Fri 09:30 - 15:00 IST)"
-    if now.strftime("%Y-%m-%d") in NSE_HOLIDAYS_2026:
+    if now.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
         return False, "NSE Holiday"
     current_time = now.time()
     if not (dtime(9, 30) <= current_time <= dtime(15, 0)):
@@ -1200,16 +1213,88 @@ def get_live_stock_quote(symbol_code):
     return {"ltp": 0.0, "chg": 0.0, "chg_pct": 0.0}
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_nifty_top7_weights():
+    """Top 7 NIFTY 50 stocks by free-float market cap from NSE India, else factsheet values."""
+    url = "https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050"
+    for attempt in range(2):
+        try:
+            res = _get_nse_session(force_refresh=attempt > 0).get(url, timeout=8)
+            res.raise_for_status()
+            caps = {
+                row["symbol"]: float(row.get("ffmc") or 0)
+                for row in res.json().get("data", [])
+                if row.get("symbol") and row.get("symbol") != "NIFTY 50"
+            }
+            total = sum(caps.values())
+            if total > 0 and sum(1 for v in caps.values() if v > 0) >= 49:
+                top = sorted(caps.items(), key=lambda kv: kv[1], reverse=True)[:7]
+                return [(c, v / total * 100) for c, v in top], "live from NSE India (free-float market cap)"
+        except Exception:
+            pass
+    return list(NIFTY_FALLBACK_WEIGHTS.items()), f"NSE factsheet of {NIFTY_WEIGHTS_AS_OF} (live NSE call unavailable)"
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_ema9_vwap(symbol_code):
+    """9 EMA and session VWAP from Yahoo Finance 5-minute candles."""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(symbol_code)}.NS"
+    try:
+        res = requests.get(url, params={"interval": "5m", "range": "5d"},
+                           headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
+        res.raise_for_status()
+        result = res.json()["chart"]["result"][0]
+        quote = result["indicators"]["quote"][0]
+        df = pd.DataFrame(
+            {k: quote[k] for k in ("high", "low", "close", "volume")},
+            index=pd.to_datetime(result["timestamp"], unit="s", utc=True).tz_convert(IST),
+        ).dropna()
+        ema9 = float(df["close"].ewm(span=9, adjust=False).mean().iloc[-1])
+        day = df[df.index.date == df.index[-1].date()]
+        volume = day["volume"].sum()
+        typical = (day["high"] + day["low"] + day["close"]) / 3
+        vwap = float((typical * day["volume"]).sum() / volume) if volume > 0 else None
+        return {"ema9": ema9, "vwap": vwap}
+    except Exception:
+        return {"ema9": None, "vwap": None}
+
+
+def indicator_dots_html(ltp, levels):
+    dots = []
+    for key, label in (("ema9", "9 EMA"), ("vwap", "VWAP")):
+        level = levels.get(key)
+        if level is None or ltp <= 0:
+            color, tip = "#9CA3AF", f"{label}: not available"
+        else:
+            above = ltp >= level
+            color = "#16A34A" if above else "#DC2626"
+            tip = f"Price {'above' if above else 'below'} {label} (₹{level:,.2f})"
+        dots.append(
+            f'<span title="{tip}" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;">'
+            f'<span style="width:16px;height:16px;border-radius:50%;background:{color};'
+            f'box-shadow:0 0 6px {color}80;display:inline-block;"></span>{label}</span>'
+        )
+    return f'<div style="display:flex;gap:12px;flex-wrap:wrap;margin:2px 0 10px;">{"".join(dots)}</div>'
+
+
 def fetch_top7_heavyweights(symbol):
-    stocks = INDEX_TOP_7_MAP.get(symbol.upper(), [])
-    results = [None] * len(stocks)
+    weights, note = {}, ""
+    if symbol.upper() == "NIFTY":
+        ranked, note = fetch_nifty_top7_weights()
+        weights = dict(ranked)
+        stocks = [(STOCK_DISPLAY_NAMES.get(c, c), c) for c, _ in ranked]
+    else:
+        stocks = INDEX_TOP_7_MAP.get(symbol.upper(), [])
+
+    def _load(stock):
+        name, code = stock
+        return {
+            "name": name, "code": code, "weight": weights.get(code), "weight_note": note,
+            "levels": fetch_ema9_vwap(code), **get_live_stock_quote(code),
+        }
+
     with ThreadPoolExecutor(max_workers=7) as pool:
-        futs = {pool.submit(get_live_stock_quote, code): (idx, name, code) for idx, (name, code) in enumerate(stocks)}
-        for fut in as_completed(futs):
-            idx, name, code = futs[fut]
-            quote = fut.result()
-            results[idx] = {"name": name, "code": code, **quote}
-    return results
+        return list(pool.map(_load, stocks))
 
 
 def _fetch_nse_all_indices():
@@ -1784,7 +1869,7 @@ def get_nifty_915_945_range_status(current_spot=None):
             "detail": "9:15 AM - 9:45 AM Nifty 50 intraday range not available yet.",
         }
 
-    if now_ist.time() < dtime(9, 45) and now_ist.weekday() < 5 and today_str not in NSE_HOLIDAYS_2026:
+    if now_ist.time() < dtime(9, 45) and now_ist.weekday() < 5 and today_str not in NSE_HOLIDAYS:
         status = "FORMING"
     elif current_spot > r_high:
         status = "ABOVE"
@@ -1905,7 +1990,8 @@ def build_trending_oi_df(records, timeframe_str):
             "Expiry Date": exp_series,
         }
     )
-    return out
+    # Latest entry on top
+    return out.sort_values("Time", ascending=False, kind="stable").reset_index(drop=True)
 
 
 def _apply_styler_map(styler, func, subset):
@@ -2452,7 +2538,7 @@ def run_streamlit_ui():
         st.header("App & automation settings", icon=":material/settings:")
         bypass_market_hours = st.checkbox(
             "Bypass market hours (09:00–15:30 IST)",
-            value=True,
+            value=False,
             key="bypass_market_hours",
             help="Allow background collector to fetch even outside Mon-Fri 9:00 AM - 3:30 PM IST.",
         )
@@ -2703,14 +2789,20 @@ def run_streamlit_ui():
                     cols7 = st.columns(len(top7))
                     for idx, item in enumerate(top7):
                         with cols7[idx]:
+                            label = item["name"]
+                            if item["weight"] is not None:
+                                label += f" ({item['weight']:.2f}%)"
                             if item["ltp"] > 0:
                                 st.metric(
-                                    label=item["name"],
+                                    label=label,
                                     value=f"₹{item['ltp']:,.2f}",
                                     delta=f"{item['chg']:+.2f} ({item['chg_pct']:+.2f}%)",
                                 )
                             else:
-                                st.metric(label=item["name"], value="₹ --.--", delta="0.00%")
+                                st.metric(label=label, value="₹ --.--", delta="0.00%")
+                            st.markdown(indicator_dots_html(item["ltp"], item["levels"]), unsafe_allow_html=True)
+                    if top7[0]["weight_note"]:
+                        st.caption(f"Nifty 50 weights: {top7[0]['weight_note']}. Dots use 5-minute candles: green = above, red = below.")
 
                 # Three Trending OI Tables (Current Week, Next Week, Current Month)
                 target_date = (

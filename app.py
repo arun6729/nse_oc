@@ -1,0 +1,3368 @@
+import csv
+import io
+import json
+import os
+import sqlite3
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, time as dtime
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+
+try:
+    import yfinance as yf
+except ImportError:
+    yf = None
+
+try:
+    import gspread
+    from google.oauth2.service_account import Credentials as GoogleCredentials
+except ImportError:
+    gspread = None
+    GoogleCredentials = None
+
+
+IST = ZoneInfo("Asia/Kolkata")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.path.join(BASE_DIR, "nse_data.db")
+SECRETS_PATH = os.path.join(BASE_DIR, ".streamlit", "secrets.toml")
+
+DB_LOCK = threading.Lock()
+NSE_SESSION_LOCK = threading.Lock()
+_NSE_SESSION = None
+_NSE_SESSION_TS = 0.0
+
+NSE_HOLIDAYS_2026 = {
+    "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31",
+    "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-28",
+    "2026-06-26", "2026-09-14", "2026-10-02", "2026-10-20",
+    "2026-11-10", "2026-11-24", "2026-12-25",
+}
+
+# PROVISIONAL: NSE had not published its 2027 circular when this was added.
+# Verify every date against the official NSE holiday list and correct as needed.
+NSE_HOLIDAYS_2027 = {
+    "2027-01-26", "2027-03-10", "2027-03-22", "2027-03-26", "2027-04-14",
+    "2027-04-15", "2027-04-19", "2027-05-17", "2027-06-16", "2027-10-29",
+}
+
+NSE_HOLIDAYS = NSE_HOLIDAYS_2026 | NSE_HOLIDAYS_2027
+
+TRACKED_INDICES = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]
+
+EXPIRY_TYPES = [
+    ("current_week", "Current Week OI", "📊 Trending OI Table — Current Week Expiry"),
+    ("next_week", "Next Week OI", "📅 Trending OI Table — Next Week Expiry"),
+    ("current_month", "Current Month OI", "🗓️ Trending OI Table — Current Month Expiry"),
+]
+
+GROWW_SYMBOL_MAP = {
+    "NIFTY": "nifty",
+    "BANKNIFTY": "nifty-bank",
+    "FINNIFTY": "nifty-financial-services",
+    "MIDCPNIFTY": "nifty-midcap-select",
+}
+
+GROWW_CASH_MAP = {
+    "NIFTY": "NIFTY50",
+    "NIFTY 50": "NIFTY50",
+    "BANKNIFTY": "NIFTYBANK",
+    "FINNIFTY": "FINNIFTY",
+    "MIDCPNIFTY": "MIDCPNIFTY",
+}
+
+# Fallback weights (%) from the NSE Indices NIFTY 50 factsheet, used if the live NSE call fails
+NIFTY_WEIGHTS_AS_OF = "30-Nov-2026"
+NIFTY_FALLBACK_WEIGHTS = {
+    "HDFCBANK": 11.09, "ICICIBANK": 9.99, "RELIANCE": 7.65, "BHARTIARTL": 5.40,
+    "LT": 4.07, "SBIN": 3.98, "INFY": 3.46, "AXISBANK": 3.31,
+}
+STOCK_DISPLAY_NAMES = {
+    "HDFCBANK": "HDFC Bank", "ICICIBANK": "ICICI Bank", "RELIANCE": "Reliance",
+    "BHARTIARTL": "Bharti Airtel", "LT": "L&T", "SBIN": "SBI", "INFY": "Infosys",
+    "AXISBANK": "Axis Bank", "KOTAKBANK": "Kotak Bank",
+}
+
+INDEX_TOP_7_MAP = {
+    "NIFTY": [(STOCK_DISPLAY_NAMES[c], c) for c in NIFTY_FALLBACK_WEIGHTS],
+    "BANKNIFTY": [
+        ("HDFC Bank", "HDFCBANK"),
+        ("ICICI Bank", "ICICIBANK"),
+        ("SBI", "SBIN"),
+        ("Kotak Bank", "KOTAKBANK"),
+        ("Axis Bank", "AXISBANK"),
+        ("IndusInd Bank", "INDUSINDBK"),
+        ("Bank of Baroda", "BANKBARODA"),
+    ],
+    "FINNIFTY": [
+        ("HDFC Bank", "HDFCBANK"),
+        ("ICICI Bank", "ICICIBANK"),
+        ("Bajaj Finance", "BAJFINANCE"),
+        ("Kotak Bank", "KOTAKBANK"),
+        ("SBI", "SBIN"),
+        ("Axis Bank", "AXISBANK"),
+        ("Bajaj Finserv", "BAJAJFINSV"),
+    ],
+    "MIDCPNIFTY": [
+        ("Max Healthcare", "MAXHEALTH"),
+        ("Indian Hotels", "INDHOTEL"),
+        ("Persistent", "PERSISTENT"),
+        ("Federal Bank", "FEDERALBNK"),
+        ("Dixon Tech", "DIXON"),
+        ("Cummins India", "CUMMINSIND"),
+        ("HDFC AMC", "HDFCAMC"),
+    ],
+}
+
+SECTOR_SPECS = [
+    {
+        "label": "Nifty Bank",
+        "nse_names": ["NIFTY BANK"],
+        "groww_codes": ["NIFTYBANK"],
+        "yf_tickers": ["^NSEBANK"],
+    },
+    {
+        "label": "FinNifty",
+        "nse_names": ["NIFTY FINANCIAL SERVICES", "NIFTY FIN SERVICE"],
+        "groww_codes": ["FINNIFTY"],
+        "yf_tickers": ["NIFTY_FIN_SERVICE.NS"],
+    },
+    {
+        "label": "Nifty IT",
+        "nse_names": ["NIFTY IT"],
+        "groww_codes": ["CNXIT", "NIFTYIT"],
+        "yf_tickers": ["^CNXIT"],
+    },
+    {
+        "label": "Nifty Consumer Durables",
+        "nse_names": ["NIFTY CONSUMER DURABLES"],
+        "groww_codes": ["NIFTYCONSDUR", "CNXCONSDUR"],
+        "yf_tickers": ["NIFTY_CONSR_DURBL.NS", "^CNXCONSUM"],
+    },
+    {
+        "label": "Nifty Energy",
+        "nse_names": ["NIFTY ENERGY"],
+        "groww_codes": ["CNXENERGY", "NIFTYENERGY"],
+        "yf_tickers": ["^CNXENERGY"],
+    },
+    {
+        "label": "Nifty Oil & Gas",
+        "nse_names": ["NIFTY OIL & GAS", "NIFTY OIL AND GAS"],
+        "groww_codes": ["NIFTYOILGAS"],
+        "yf_tickers": ["NIFTY_OIL_AND_GAS.NS"],
+    },
+    {
+        "label": "Nifty Auto",
+        "nse_names": ["NIFTY AUTO"],
+        "groww_codes": ["CNXAUTO", "NIFTYAUTO"],
+        "yf_tickers": ["^CNXAUTO"],
+    },
+]
+
+ADV_DEC_INDEX_MAP = {
+    "NIFTY 50": {
+        "nse_names": ["NIFTY 50"],
+        "constituents": [
+            "HDFCBANK", "RELIANCE", "ICICIBANK", "BHARTIARTL", "INFY", "LT", "TCS",
+            "SBIN", "AXISBANK", "ITC", "KOTAKBANK", "BAJFINANCE", "HINDUNILVR",
+            "MARUTI", "M&M", "SUNPHARMA", "NTPC", "TITAN", "ULTRACEMCO", "HCLTECH",
+            "TATAMOTORS", "POWERGRID", "ONGC", "COALINDIA", "ASIANPAINT", "ADANIPORTS",
+            "ADANIENT", "BAJAJFINSV", "BEL", "TRENT", "JSWSTEEL", "TATASTEEL", "WIPRO",
+            "NESTLEIND", "GRASIM", "TECHM", "HINDALCO", "CIPLA", "DRREDDY", "SBILIFE",
+            "HDFCLIFE", "INDUSINDBK", "EICHERMOT", "BAJAJ-AUTO", "HEROMOTOCO",
+            "APOLLOHOSP", "BPCL", "BRITANNIA", "DIVISLAB", "SHRIRAMFIN",
+        ],
+    },
+    "BANKNIFTY": {
+        "nse_names": ["NIFTY BANK"],
+        "constituents": [
+            "HDFCBANK", "ICICIBANK", "SBIN", "KOTAKBANK", "AXISBANK", "INDUSINDBK",
+            "BANKBARODA", "PNB", "CANBK", "AUBANK", "FEDERALBNK", "IDFCFIRSTB",
+        ],
+    },
+    "MIDCPNIFTY": {
+        "nse_names": ["NIFTY MIDCAP SELECT"],
+        "constituents": [
+            "MAXHEALTH", "INDHOTEL", "PERSISTENT", "FEDERALBNK", "DIXON", "CUMMINSIND",
+            "HDFCAMC", "GODREJPROP", "IDFCFIRSTB", "COFORGE", "AUROPHARMA", "LUPIN",
+            "POLYCAB", "MPHASIS", "PIIND", "ASHOKLEY", "BHARATFORG", "CONCOR",
+            "VOLTAS", "ASTRAL", "MRF", "PAGEIND", "UPL", "YESBANK", "IDEA",
+        ],
+    },
+    "FINNIFTY": {
+        "nse_names": ["NIFTY FINANCIAL SERVICES"],
+        "constituents": [
+            "HDFCBANK", "ICICIBANK", "BAJFINANCE", "KOTAKBANK", "SBIN", "AXISBANK",
+            "BAJAJFINSV", "SBILIFE", "HDFCLIFE", "SHRIRAMFIN", "CHOLAFIN", "PFC",
+            "RECLTD", "ICICIPRULI", "ICICIGI", "SBICARD", "MUTHOOTFIN", "HDFCAMC",
+            "LICHSGFIN", "MCX",
+        ],
+    },
+}
+
+MCX_COMMODITIES = [
+    {"symbol": "GOLD", "label": "Gold", "yf_ticker": "GC=F"},
+    {"symbol": "GOLDM", "label": "Gold Mini", "yf_ticker": "GC=F"},
+    {"symbol": "SILVER", "label": "Silver", "yf_ticker": "SI=F"},
+    {"symbol": "SILVERM", "label": "Silver Mini", "yf_ticker": "SI=F"},
+    {"symbol": "CRUDEOIL", "label": "Crude Oil", "yf_ticker": "CL=F"},
+    {"symbol": "CRUDEOILM", "label": "Crude Oil Mini", "yf_ticker": "CL=F"},
+    {"symbol": "NATURALGAS", "label": "Natural Gas", "yf_ticker": "NG=F"},
+    {"symbol": "NATGASMINI", "label": "Natural Gas Mini", "yf_ticker": "NG=F"},
+]
+MCX_SYMBOL_LABELS = {c["symbol"]: f"{c['symbol']} ({c['label']})" for c in MCX_COMMODITIES}
+MCX_CONTRACT_CACHE = {"ts": 0.0, "data": {}}
+MCX_CACHE_LOCK = threading.Lock()
+
+# Shared background worker state (survives browser reloads / closed tabs)
+COLLECTOR_STATE = {
+    "started": False,
+    "last_fetch_at": None,
+    "last_fetch_status": "Initializing...",
+    "last_mcx_fetch_at": None,
+    "last_mcx_status": "Pending hourly MCX cycle",
+    "last_mcx_hour": None,
+    "last_gsheet_sync_at": None,
+    "last_gsheet_status": "Not synced yet",
+    "fetch_interval_sec": 900,
+    "force_market_hours": False,
+    "force_gsheet_sync": False,
+    "gsheet_symbol": "NIFTY",
+    "gsheet_timeframe": "15 min",
+    "cycles": 0,
+}
+COLLECTOR_STATE_LOCK = threading.Lock()
+RUNTIME_SECRETS = {}
+RUNTIME_SECRETS_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# Secrets & Configuration Helpers
+# ---------------------------------------------------------------------------
+def _format_toml_value(val):
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    escaped = (
+        str(val)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def _load_toml_secrets():
+    """Load secrets.toml (or secret.toml fallback) as a dict."""
+    alt_path = os.path.join(BASE_DIR, ".streamlit", "secret.toml")
+    path_to_read = SECRETS_PATH if os.path.exists(SECRETS_PATH) else (alt_path if os.path.exists(alt_path) else None)
+    if not path_to_read:
+        return {}
+    try:
+        import tomllib
+        with open(path_to_read, "rb") as f:
+            return tomllib.load(f)
+    except Exception:
+        pass
+    try:
+        import toml
+        with open(path_to_read, "r", encoding="utf-8") as f:
+            return toml.load(f)
+    except Exception:
+        pass
+    try:
+        with open(path_to_read, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        result = {}
+        section = None
+        for line in lines:
+            line_str = line.strip()
+            if line_str.startswith("[") and line_str.endswith("]"):
+                section = line_str[1:-1].strip()
+                result.setdefault(section, {})
+            elif section and "=" in line_str and not line_str.startswith("#"):
+                k, v = line_str.split("=", 1)
+                result[section][k.strip()] = v.strip().strip('"').strip("'")
+        return result
+    except Exception:
+        return {}
+
+
+def _save_setting_sqlite(section_name, kv_dict):
+    """Persist configuration key/values in local SQLite as a fallback when secrets.toml is read-only."""
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_FILE, timeout=15)
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    section TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (section, key)
+                );
+                """
+            )
+            for k, v in kv_dict.items():
+                cursor.execute(
+                    """
+                    INSERT INTO app_settings (section, key, value, updated_at)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(section, key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (str(section_name), str(k), str(v)),
+                )
+            conn.commit()
+            conn.close()
+        return True
+    except Exception:
+        return False
+
+
+def _load_setting_sqlite(section_name):
+    """Load configuration key/values for a section from SQLite app_settings."""
+    if not os.path.exists(DB_FILE):
+        return {}
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_FILE, timeout=15)
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT key, value FROM app_settings WHERE section = ?",
+                (str(section_name),),
+            )
+            rows = cursor.fetchall()
+            conn.close()
+        return {str(k): str(v) for k, v in rows}
+    except Exception:
+        return {}
+
+
+def _delete_setting_sqlite(section_name):
+    """Remove SQLite override for a section after secrets.toml has been written."""
+    if not os.path.exists(DB_FILE):
+        return
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_FILE, timeout=15)
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM app_settings WHERE section = ?", (str(section_name),))
+            conn.commit()
+            conn.close()
+    except Exception:
+        pass
+
+
+def _save_config_section(section_name, kv_dict):
+    """
+    Save config section to runtime memory/session, .streamlit/secrets.toml (when writable),
+    or SQLite fallback (when deployed on a read-only web host such as Streamlit Cloud).
+    Returns (ok: bool, target: str, message: str).
+    """
+    clean_kv = {str(k): str(v) for k, v in kv_dict.items()}
+    with RUNTIME_SECRETS_LOCK:
+        RUNTIME_SECRETS.setdefault(section_name, {}).update(clean_kv)
+    try:
+        ss_rt = st.session_state.setdefault("_runtime_secrets", {})
+        ss_rt.setdefault(section_name, {}).update(clean_kv)
+    except Exception:
+        pass
+
+    toml_err = None
+    try:
+        existing = _load_toml_secrets()
+        existing.setdefault(section_name, {})
+        if not isinstance(existing[section_name], dict):
+            existing[section_name] = {}
+        existing[section_name].update(clean_kv)
+        lines_out = []
+        for sec, vals in existing.items():
+            if not isinstance(vals, dict):
+                continue
+            lines_out.append(f"[{sec}]\n")
+            for k, v in vals.items():
+                lines_out.append(f"{k} = {_format_toml_value(v)}\n")
+            lines_out.append("\n")
+        os.makedirs(os.path.dirname(SECRETS_PATH), exist_ok=True)
+        with open(SECRETS_PATH, "w", encoding="utf-8") as f:
+            f.writelines(lines_out)
+        try:
+            if hasattr(st, "secrets") and hasattr(st.secrets, "_reset"):
+                st.secrets._reset()
+        except Exception:
+            pass
+        _delete_setting_sqlite(section_name)
+        return True, "secrets.toml", "Saved to `.streamlit/secrets.toml`!"
+    except Exception as exc:
+        toml_err = exc
+
+    if _save_setting_sqlite(section_name, clean_kv):
+        return (
+            True,
+            "sqlite",
+            f"Saved for this live deployment (`.streamlit/secrets.toml` is read-only here: {type(toml_err).__name__}). "
+            f"To persist across cloud restarts, also add `[{section_name}]` in App Settings → Secrets.",
+        )
+
+    return (
+        True,
+        "memory",
+        f"Activated in live server memory (disk storage is read-only: {type(toml_err).__name__}). "
+        f"Add `[{section_name}]` in App Settings → Secrets to persist across restarts.",
+    )
+
+
+def _save_toml_section(section_name, kv_dict):
+    """Write or update a [section] block inside .streamlit/secrets.toml with runtime/DB fallback."""
+    ok, _, _ = _save_config_section(section_name, kv_dict)
+    return ok
+
+
+def _read_secret_section(section_name):
+    """Read a config section safely from st.secrets, secrets.toml, SQLite fallback, and runtime state."""
+    merged = {}
+    try:
+        if hasattr(st, "secrets") and section_name in st.secrets:
+            merged.update(dict(st.secrets[section_name]))
+    except Exception:
+        pass
+    file_sec = _load_toml_secrets().get(section_name, {})
+    if isinstance(file_sec, dict):
+        merged.update(file_sec)
+    db_sec = _load_setting_sqlite(section_name)
+    if db_sec:
+        merged.update(db_sec)
+    with RUNTIME_SECRETS_LOCK:
+        rt_sec = dict(RUNTIME_SECRETS.get(section_name, {}))
+    if rt_sec:
+        merged.update(rt_sec)
+    try:
+        ss_sec = st.session_state.get("_runtime_secrets", {}).get(section_name, {})
+        if isinstance(ss_sec, dict):
+            merged.update(ss_sec)
+    except Exception:
+        pass
+    return merged
+
+
+def get_supabase_secrets():
+    sb = _read_secret_section("supabase")
+    url = str(sb.get("url", "")).strip()
+    key = str(sb.get("key", "")).strip()
+    if url and key and url != "YOUR_SUPABASE_URL" and key != "YOUR_SUPABASE_ANON_KEY":
+        return {"url": url, "key": key}
+    return None
+
+
+def get_google_sheets_secrets():
+    gs = _read_secret_section("google_sheets")
+    spreadsheet_id = str(gs.get("spreadsheet_id", "")).strip()
+    credentials_file = str(gs.get("credentials_file", "")).strip()
+    credentials_json = gs.get("credentials_json", "")
+    sync_symbol = str(gs.get("sync_symbol", "NIFTY")).strip().upper() or "NIFTY"
+    sync_timeframe = str(gs.get("sync_timeframe", "15 min")).strip() or "15 min"
+    if not spreadsheet_id or spreadsheet_id == "YOUR_GOOGLE_SHEET_ID":
+        return None
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "credentials_file": credentials_file,
+        "credentials_json": credentials_json,
+        "sync_symbol": sync_symbol,
+        "sync_timeframe": sync_timeframe,
+    }
+
+
+def get_dhan_secrets():
+    """Read optional DhanHQ v2 API credentials for live MCX option chains."""
+    dh = _read_secret_section("dhan")
+    client_id = str(dh.get("client_id", "")).strip()
+    access_token = str(dh.get("access_token", "")).strip()
+    if (
+        client_id
+        and access_token
+        and client_id != "YOUR_DHAN_CLIENT_ID"
+        and access_token != "YOUR_DHAN_ACCESS_TOKEN"
+    ):
+        return {"client_id": client_id, "access_token": access_token}
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Market Schedule Helpers
+# ---------------------------------------------------------------------------
+def is_market_open(now_ist=None):
+    now = now_ist or datetime.now(IST)
+    if now.weekday() >= 5:
+        return False, "Market is closed on weekends (Mon-Fri active)."
+    if now.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
+        return False, "Market is closed today (NSE Holiday)."
+    current_time = now.time()
+    if not (dtime(9, 0) <= current_time <= dtime(15, 30)):
+        return False, f"Paused outside trading hours (09:00 - 15:30 IST). Current: {current_time.strftime('%H:%M:%S')} IST"
+    return True, "Market is open."
+
+
+def is_mcx_market_open(now_ist=None):
+    """MCX Commodity market hours: Mon-Fri, 09:00 AM - 11:55 PM IST (excluding holidays)."""
+    now = now_ist or datetime.now(IST)
+    if now.weekday() >= 5:
+        return False, "MCX is closed on weekends (Mon-Fri active)."
+    if now.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
+        return False, "MCX is closed today (Exchange Holiday)."
+    current_time = now.time()
+    if not (dtime(9, 0) <= current_time <= dtime(23, 55)):
+        return False, f"Paused outside MCX hours (09:00 - 23:55 IST). Current: {current_time.strftime('%H:%M:%S')} IST"
+    return True, "MCX market is open."
+
+
+def is_gsheet_sync_window(now_ist=None):
+    """Google Sheet auto-sync window: Mon-Fri, 09:30 AM - 03:00 PM IST (excluding holidays)."""
+    now = now_ist or datetime.now(IST)
+    if now.weekday() >= 5:
+        return False, "Weekend (Mon-Fri 09:30 - 15:00 IST)"
+    if now.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
+        return False, "NSE Holiday"
+    current_time = now.time()
+    if not (dtime(9, 30) <= current_time <= dtime(15, 0)):
+        return False, f"Outside 09:30 - 15:00 IST (Now: {current_time.strftime('%H:%M')} IST)"
+    return True, "Active sync window (09:30 - 15:00 IST)"
+
+
+# ---------------------------------------------------------------------------
+# SQLite & Supabase Persistence
+# ---------------------------------------------------------------------------
+def init_sqlite_db():
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_FILE, timeout=15)
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS nse_options_data (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL,
+                time TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                expiry_type TEXT DEFAULT 'current_week',
+                expiry_date TEXT DEFAULT '',
+                spot_price REAL,
+                total_ce_oi INTEGER,
+                ce_change_pct REAL,
+                total_pe_oi INTEGER,
+                pe_change_pct REAL,
+                pcr REAL,
+                diff_ce_pe INTEGER,
+                max_pain REAL,
+                otm_metrics TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        # Safe schema migration for pre-existing nse_data.db
+        cursor.execute("PRAGMA table_info(nse_options_data);")
+        existing_cols = {row[1] for row in cursor.fetchall()}
+        if "expiry_type" not in existing_cols:
+            cursor.execute("ALTER TABLE nse_options_data ADD COLUMN expiry_type TEXT DEFAULT 'current_week';")
+        if "expiry_date" not in existing_cols:
+            cursor.execute("ALTER TABLE nse_options_data ADD COLUMN expiry_date TEXT DEFAULT '';")
+
+        cursor.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_nse_options_lookup
+            ON nse_options_data (symbol, date, expiry_type, time);
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS nifty_opening_range (
+                date TEXT PRIMARY KEY,
+                range_high REAL NOT NULL,
+                range_low REAL NOT NULL,
+                computed_at TEXT NOT NULL
+            );
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mcx_options_data (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL,
+                time TEXT NOT NULL,
+                commodity TEXT NOT NULL,
+                expiry_date TEXT DEFAULT '',
+                fut_symbol TEXT DEFAULT '',
+                spot_price REAL DEFAULT 0.0,
+                total_ce_oi INTEGER DEFAULT 0,
+                total_pe_oi INTEGER DEFAULT 0,
+                pcr REAL DEFAULT 0.0,
+                diff_ce_pe INTEGER DEFAULT 0,
+                source TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        cursor.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_mcx_options_lookup
+            ON mcx_options_data (commodity, date, time);
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                section TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (section, key)
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+
+init_sqlite_db()
+
+
+def insert_to_sqlite(symbol, record):
+    """Upsert a snapshot row for (date, time, symbol, expiry_type) into SQLite."""
+    date_str = record.get("date") or datetime.now(IST).strftime("%Y-%m-%d")
+    time_str = record.get("time", record.get("Time", ""))
+    expiry_type = record.get("expiry_type", "current_week")
+    expiry_date = record.get("expiry_date", "")
+    ce_oi = int(record.get("total_ce_oi", record.get("Total CE OI", 0)) or 0)
+    pe_oi = int(record.get("total_pe_oi", record.get("Total PE OI", 0)) or 0)
+    diff_oi = pe_oi - ce_oi
+    pcr = float(record.get("pcr", record.get("PCR", 0.0)) or 0.0)
+    spot_price = float(record.get("spot_price", 0.0) or 0.0)
+    sym_up = symbol.upper()
+
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_FILE, timeout=15)
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id FROM nse_options_data
+                WHERE date = ? AND time = ? AND symbol = ? AND COALESCE(expiry_type, 'current_week') = ?
+                LIMIT 1
+                """,
+                (date_str, time_str, sym_up, expiry_type),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                cursor.execute(
+                    """
+                    UPDATE nse_options_data
+                    SET expiry_date = ?, spot_price = ?, total_ce_oi = ?, total_pe_oi = ?,
+                        pcr = ?, diff_ce_pe = ?
+                    WHERE id = ?
+                    """,
+                    (expiry_date, spot_price, ce_oi, pe_oi, pcr, diff_oi, existing[0]),
+                )
+            else:
+                cursor.execute(
+                    """
+                    INSERT INTO nse_options_data (
+                        date, time, symbol, expiry_type, expiry_date, spot_price,
+                        total_ce_oi, ce_change_pct, total_pe_oi, pe_change_pct,
+                        pcr, diff_ce_pe, max_pain, otm_metrics
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        date_str, time_str, sym_up, expiry_type, expiry_date, spot_price,
+                        ce_oi, 0.0, pe_oi, 0.0, pcr, diff_oi, 0.0, "{}",
+                    ),
+                )
+            conn.commit()
+            conn.close()
+        return True, "Success"
+    except Exception as e:
+        return False, str(e)
+
+
+def fetch_from_sqlite_historical(symbol, date_str, expiry_type=None):
+    if not os.path.exists(DB_FILE):
+        return []
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_FILE, timeout=15)
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            if expiry_type:
+                cursor.execute(
+                    """
+                    SELECT date, time, symbol, COALESCE(expiry_type, 'current_week') AS expiry_type,
+                           COALESCE(expiry_date, '') AS expiry_date, spot_price,
+                           total_ce_oi, total_pe_oi, pcr, diff_ce_pe
+                    FROM nse_options_data
+                    WHERE symbol = ? AND date = ? AND COALESCE(expiry_type, 'current_week') = ?
+                    ORDER BY time ASC
+                    """,
+                    (symbol.upper(), date_str, expiry_type),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT date, time, symbol, COALESCE(expiry_type, 'current_week') AS expiry_type,
+                           COALESCE(expiry_date, '') AS expiry_date, spot_price,
+                           total_ce_oi, total_pe_oi, pcr, diff_ce_pe
+                    FROM nse_options_data
+                    WHERE symbol = ? AND date = ?
+                    ORDER BY time ASC
+                    """,
+                    (symbol.upper(), date_str),
+                )
+            rows = cursor.fetchall()
+            conn.close()
+        return [
+            {
+                "date": r["date"],
+                "time": r["time"],
+                "symbol": r["symbol"],
+                "expiry_type": r["expiry_type"],
+                "expiry_date": r["expiry_date"],
+                "spot_price": r["spot_price"] or 0.0,
+                "total_ce_oi": r["total_ce_oi"] or 0,
+                "total_pe_oi": r["total_pe_oi"] or 0,
+                "pcr": r["pcr"] or 0.0,
+                "diff_ce_pe": (r["total_pe_oi"] or 0) - (r["total_ce_oi"] or 0),
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []
+
+
+def insert_to_supabase(symbol, record):
+    sb = get_supabase_secrets()
+    if not sb:
+        return False, "Not Configured"
+    try:
+        date_str = record.get("date") or datetime.now(IST).strftime("%Y-%m-%d")
+        ce_oi = int(record.get("total_ce_oi", record.get("Total CE OI", 0)) or 0)
+        pe_oi = int(record.get("total_pe_oi", record.get("Total PE OI", 0)) or 0)
+        payload = {
+            "date": date_str,
+            "time": record.get("time", record.get("Time", "")),
+            "symbol": symbol.upper(),
+            "spot_price": record.get("spot_price", 0.0),
+            "total_ce_oi": ce_oi,
+            "ce_change_pct": 0,
+            "total_pe_oi": pe_oi,
+            "pe_change_pct": 0,
+            "pcr": record.get("pcr", record.get("PCR", 0)),
+            "diff_ce_pe": pe_oi - ce_oi,
+            "otm_metrics": json.dumps(
+                {
+                    "expiry_type": record.get("expiry_type", "current_week"),
+                    "expiry_date": record.get("expiry_date", ""),
+                }
+            ),
+        }
+        headers = {
+            "apikey": sb["key"],
+            "Authorization": f"Bearer {sb['key']}",
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        }
+        res = requests.post(f"{sb['url']}/rest/v1/nse_options_data", headers=headers, json=payload, timeout=5)
+        if res.status_code in (200, 201, 204):
+            return True, "Success"
+        return False, f"HTTP {res.status_code}"
+    except Exception as e:
+        return False, str(e)
+
+
+def fetch_from_supabase_historical(symbol, date_str, expiry_type=None):
+    sb = get_supabase_secrets()
+    if not sb:
+        return None
+    try:
+        headers = {
+            "apikey": sb["key"],
+            "Authorization": f"Bearer {sb['key']}",
+            "Content-Type": "application/json",
+        }
+        endpoint = f"{sb['url']}/rest/v1/nse_options_data?symbol=eq.{symbol.upper()}&date=eq.{date_str}&select=*&order=time.asc"
+        res = requests.get(endpoint, headers=headers, timeout=10)
+        if res.status_code != 200:
+            return None
+        rows = res.json()
+        parsed = []
+        for r in rows:
+            meta = {}
+            raw_meta = r.get("otm_metrics")
+            if isinstance(raw_meta, str) and raw_meta:
+                try:
+                    meta = json.loads(raw_meta)
+                except Exception:
+                    meta = {}
+            elif isinstance(raw_meta, dict):
+                meta = raw_meta
+            r_exp_type = r.get("expiry_type") or meta.get("expiry_type") or "current_week"
+            r_exp_date = r.get("expiry_date") or meta.get("expiry_date") or ""
+            if expiry_type and r_exp_type != expiry_type:
+                continue
+            ce_oi = r.get("total_ce_oi", 0) or 0
+            pe_oi = r.get("total_pe_oi", 0) or 0
+            parsed.append(
+                {
+                    "date": r.get("date", date_str),
+                    "time": r.get("time", ""),
+                    "symbol": r.get("symbol", symbol.upper()),
+                    "expiry_type": r_exp_type,
+                    "expiry_date": r_exp_date,
+                    "spot_price": r.get("spot_price", 0.0) or 0.0,
+                    "total_ce_oi": ce_oi,
+                    "total_pe_oi": pe_oi,
+                    "pcr": r.get("pcr", 0.0) or 0.0,
+                    "diff_ce_pe": pe_oi - ce_oi,
+                }
+            )
+        return parsed
+    except Exception:
+        return None
+
+
+def fetch_historical_data(symbol, date_str, expiry_type=None, db_source="Auto (Supabase -> SQLite)"):
+    data = None
+    if db_source in ["Auto (Supabase -> SQLite)", "Supabase Cloud Only"]:
+        data = fetch_from_supabase_historical(symbol, date_str, expiry_type=expiry_type)
+    if db_source == "Local SQLite Only" or (db_source == "Auto (Supabase -> SQLite)" and not data):
+        data = fetch_from_sqlite_historical(symbol, date_str, expiry_type=expiry_type)
+    return data or []
+
+
+# ---------------------------------------------------------------------------
+# NSE / Groww / Yahoo Finance Data Fetchers
+# ---------------------------------------------------------------------------
+def _get_nse_session(force_refresh=False):
+    """Return a cookie-primed requests.Session for NSE India JSON endpoints."""
+    global _NSE_SESSION, _NSE_SESSION_TS
+    with NSE_SESSION_LOCK:
+        now_ts = time.time()
+        if _NSE_SESSION is None or force_refresh or (now_ts - _NSE_SESSION_TS > 240):
+            sess = requests.Session()
+            sess.headers.update(
+                {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/124.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "application/json, text/plain, */*",
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "Referer": "https://www.nseindia.com/option-chain",
+                }
+            )
+            try:
+                sess.get("https://www.nseindia.com/option-chain", timeout=8)
+            except Exception:
+                pass
+            _NSE_SESSION = sess
+            _NSE_SESSION_TS = now_ts
+        return _NSE_SESSION
+
+
+def _parse_date_flexible(val):
+    if not val:
+        return None
+    if isinstance(val, (int, float)):
+        try:
+            ts = val / 1000.0 if val > 10_000_000_000 else float(val)
+            return datetime.fromtimestamp(ts, tz=IST).date()
+        except Exception:
+            return None
+    s = str(val).strip()
+    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _select_three_expiries(expiry_dates):
+    """
+    Given a list of date objects, return:
+    {
+      'current_week': date | None,
+      'next_week': date | None,
+      'current_month': date | None,
+    }
+    """
+    today_ist = datetime.now(IST).date()
+    valid = sorted({d for d in expiry_dates if d is not None and d >= today_ist})
+    if not valid:
+        return {"current_week": None, "next_week": None, "current_month": None}
+
+    current_week = valid[0]
+    next_week = valid[1] if (len(valid) > 1 and (valid[1] - current_week).days <= 10) else None
+
+    same_month = [d for d in valid if d.year == current_week.year and d.month == current_week.month]
+    current_month = max(same_month) if same_month else valid[-1]
+    return {
+        "current_week": current_week,
+        "next_week": next_week,
+        "current_month": current_month,
+    }
+
+
+def _extract_groww_expiry_dates(oc_json):
+    """Extract all expiry dates from a Groww option chain JSON payload."""
+    candidates = []
+    oc = oc_json.get("optionChain", {}) if isinstance(oc_json, dict) else {}
+    containers = (
+        oc_json,
+        oc_json.get("expiryDetailsDto", {}) if isinstance(oc_json, dict) else {},
+        oc_json.get("expiryDetails", {}) if isinstance(oc_json, dict) else {},
+        oc,
+        oc.get("expiryDetailsDto", {}) if isinstance(oc, dict) else {},
+        oc.get("expiryDetails", {}) if isinstance(oc, dict) else {},
+    )
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        for key in ("expiryDates", "expiries", "allExpiries", "expiryList"):
+            raw_list = container.get(key)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    d = _parse_date_flexible(item)
+                    if d:
+                        candidates.append(d)
+        for key in ("currentExpiry", "expiryDate"):
+            d = _parse_date_flexible(container.get(key))
+            if d:
+                candidates.append(d)
+    return sorted(set(candidates))
+
+
+def _sum_groww_oi(oc_json):
+    chains = oc_json.get("optionChain", {}).get("optionChains", []) if isinstance(oc_json, dict) else []
+    total_ce = 0
+    total_pe = 0
+    for row in chains:
+        total_ce += int((row.get("callOption") or {}).get("openInterest", 0) or 0)
+        total_pe += int((row.get("putOption") or {}).get("openInterest", 0) or 0)
+    return total_ce, total_pe
+
+
+def _fetch_groww_oc_with_err(symbol, expiry_iso=None):
+    groww_sym = GROWW_SYMBOL_MAP.get(symbol.upper(), symbol.lower())
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://groww.in/",
+    }
+    if expiry_iso and expiry_iso != "latest":
+        urls = [
+            f"https://groww.in/v1/api/option_chain_service/v1/option_chain/derivatives/{groww_sym}?expiry={expiry_iso}",
+            f"https://groww.in/v1/api/option_chain_service/v1/option_chain/{groww_sym}?expiry={expiry_iso}",
+        ]
+    else:
+        urls = [
+            f"https://groww.in/v1/api/option_chain_service/v1/option_chain/{groww_sym}?expiry=latest",
+        ]
+
+    last_err = None
+    for url in urls:
+        try:
+            res = requests.get(url, headers=headers, timeout=10)
+            if res.status_code == 200:
+                data = res.json()
+                chains = data.get("optionChain", {}).get("optionChains", [])
+                if chains:
+                    return data, None
+                last_err = "Empty optionChains"
+            else:
+                last_err = f"HTTP {res.status_code}"
+        except Exception as e:
+            last_err = str(e)
+    return None, last_err
+
+
+def _fetch_groww_oc(symbol, expiry_iso=None):
+    data, _ = _fetch_groww_oc_with_err(symbol, expiry_iso=expiry_iso)
+    return data
+
+
+def _fetch_nse_all_expiries_oi(symbol):
+    """Query NSE v3 option-chain endpoints for current_week, next_week, and current_month."""
+    try:
+        sess = _get_nse_session()
+        info_url = f"https://www.nseindia.com/api/option-chain-contract-info?symbol={symbol.upper()}"
+        res = sess.get(info_url, timeout=10)
+        if res.status_code in (401, 403):
+            sess = _get_nse_session(force_refresh=True)
+            res = sess.get(info_url, timeout=10)
+        if res.status_code != 200:
+            return {}
+
+        raw_expiries = (res.json() or {}).get("expiryDates", [])
+        date_to_raw = {}
+        for raw_exp in raw_expiries:
+            d = _parse_date_flexible(raw_exp)
+            if d:
+                date_to_raw[d] = raw_exp
+
+        selected = _select_three_expiries(list(date_to_raw.keys()))
+        needed_raws = {
+            date_to_raw[d]
+            for d in selected.values()
+            if d is not None and d in date_to_raw
+        }
+
+        totals_by_raw = {}
+        for raw_exp in sorted(needed_raws):
+            v3_url = (
+                f"https://www.nseindia.com/api/option-chain-v3"
+                f"?type=Indices&symbol={symbol.upper()}&expiry={raw_exp}"
+            )
+            r_v3 = sess.get(v3_url, timeout=10)
+            if r_v3.status_code != 200 or not r_v3.text:
+                continue
+            payload = r_v3.json() or {}
+            records = payload.get("records", {})
+            ce_oi = 0
+            pe_oi = 0
+            for item in records.get("data", []):
+                ce_oi += int((item.get("CE") or {}).get("openInterest", 0) or 0)
+                pe_oi += int((item.get("PE") or {}).get("openInterest", 0) or 0)
+            if ce_oi == 0 and pe_oi == 0:
+                filtered = payload.get("filtered", {})
+                ce_oi = int(round(float((filtered.get("CE") or {}).get("totOI", 0) or 0)))
+                pe_oi = int(round(float((filtered.get("PE") or {}).get("totOI", 0) or 0)))
+            if ce_oi > 0 or pe_oi > 0:
+                totals_by_raw[raw_exp] = (ce_oi, pe_oi)
+
+        out = {}
+        for exp_type, exp_date in selected.items():
+            if not exp_date:
+                continue
+            raw_exp = date_to_raw.get(exp_date)
+            if raw_exp not in totals_by_raw:
+                continue
+            ce_oi, pe_oi = totals_by_raw[raw_exp]
+            pcr = round(pe_oi / ce_oi, 4) if ce_oi > 0 else 0.0
+            out[exp_type] = {
+                "expiry_date": exp_date.strftime("%Y-%m-%d"),
+                "total_ce_oi": ce_oi,
+                "total_pe_oi": pe_oi,
+                "diff_oi": pe_oi - ce_oi,
+                "pcr": pcr,
+            }
+        return out
+    except Exception:
+        return {}
+
+
+def _extract_groww_active_expiry(oc_json):
+    """Return the active expiry date represented by a Groww option chain response."""
+    oc = oc_json.get("optionChain", {}) if isinstance(oc_json, dict) else {}
+    containers = (
+        oc_json.get("expiryDetailsDto", {}) if isinstance(oc_json, dict) else {},
+        oc_json.get("expiryDetails", {}) if isinstance(oc_json, dict) else {},
+        oc.get("expiryDetailsDto", {}) if isinstance(oc, dict) else {},
+        oc.get("expiryDetails", {}) if isinstance(oc, dict) else {},
+        oc,
+        oc_json,
+    )
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        for key in ("currentExpiry", "expiryDate"):
+            d = _parse_date_flexible(container.get(key))
+            if d:
+                return d
+    return None
+
+
+def fetch_multi_expiry_oi(symbol):
+    """
+    Fetch Total CE OI and Total PE OI for:
+      - current_week
+      - next_week
+      - current_month
+    Prefers NSE v3 option-chain endpoints, and falls back to Groww derivatives
+    per-expiry queries when NSE is unavailable (e.g. on cloud IPs).
+    """
+    nse_data = _fetch_nse_all_expiries_oi(symbol)
+    if nse_data and any((v.get("total_ce_oi", 0) > 0 or v.get("total_pe_oi", 0) > 0) for v in nse_data.values()):
+        return nse_data
+
+    latest_json, latest_err = _fetch_groww_oc_with_err(symbol)
+    if not latest_json:
+        with COLLECTOR_STATE_LOCK:
+            COLLECTOR_STATE["last_fetch_status"] = f"Groww latest failed ({symbol}): {latest_err}"
+        return {}
+
+    exp_dates = _extract_groww_expiry_dates(latest_json)
+    selected = _select_three_expiries(exp_dates)
+    if not selected["current_week"]:
+        ce_oi, pe_oi = _sum_groww_oi(latest_json)
+        return {
+            "current_week": {
+                "expiry_date": "Latest",
+                "total_ce_oi": ce_oi,
+                "total_pe_oi": pe_oi,
+                "diff_oi": pe_oi - ce_oi,
+                "pcr": round(pe_oi / ce_oi, 4) if ce_oi > 0 else 0.0,
+            }
+        }
+
+    cache_by_iso = {}
+    first_iso = selected["current_week"].strftime("%Y-%m-%d")
+    ce0, pe0 = _sum_groww_oi(latest_json)
+    cache_by_iso[first_iso] = (ce0, pe0)
+
+    needed_isos = sorted(
+        {
+            d.strftime("%Y-%m-%d")
+            for d in selected.values()
+            if d is not None and d.strftime("%Y-%m-%d") not in cache_by_iso
+        }
+    )
+
+    debug_notes = []
+    for iso in needed_isos:
+        time.sleep(0.2)
+        res_json, err = _fetch_groww_oc_with_err(symbol, iso)
+        if not res_json:
+            debug_notes.append(f"{iso}: {err}")
+            continue
+        active_exp = _extract_groww_active_expiry(res_json)
+        if active_exp is None or active_exp.strftime("%Y-%m-%d") == iso:
+            cache_by_iso[iso] = _sum_groww_oi(res_json)
+        else:
+            debug_notes.append(f"{iso}: got {active_exp.strftime('%Y-%m-%d')}")
+
+    if debug_notes:
+        with COLLECTOR_STATE_LOCK:
+            COLLECTOR_STATE["last_fetch_status"] = f"{symbol} Groww partial: " + "; ".join(debug_notes)
+
+    result = {}
+    for exp_type, exp_date in selected.items():
+        if exp_date is None:
+            continue
+        iso = exp_date.strftime("%Y-%m-%d")
+        if iso not in cache_by_iso:
+            continue
+        ce_oi, pe_oi = cache_by_iso[iso]
+        result[exp_type] = {
+            "expiry_date": iso,
+            "total_ce_oi": ce_oi,
+            "total_pe_oi": pe_oi,
+            "diff_oi": pe_oi - ce_oi,
+            "pcr": round(pe_oi / ce_oi, 4) if ce_oi > 0 else 0.0,
+        }
+    return result
+
+
+def get_live_stock_quote(symbol_code):
+    groww_code = GROWW_CASH_MAP.get(symbol_code.upper(), symbol_code.upper())
+    url = f"https://groww.in/v1/api/stocks_data/v1/tr_live_prices/exchange/NSE/segment/CASH/{groww_code}/latest"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        res = requests.get(url, headers=headers, timeout=5)
+        if res.status_code == 200:
+            d = res.json()
+            ltp = float(d.get("ltp") or 0.0)
+            chg = float(d.get("dayChange") or 0.0)
+            chg_pct = float(d.get("dayChangePerc") or 0.0)
+            if ltp > 0:
+                return {"ltp": ltp, "chg": chg, "chg_pct": chg_pct}
+    except Exception:
+        pass
+
+    # Fallback to Yahoo Finance chart endpoint
+    yf_sym = "^NSEI" if symbol_code.upper() in ("NIFTY", "NIFTY 50") else (
+        "^NSEBANK" if symbol_code.upper() == "BANKNIFTY" else f"{symbol_code.upper()}.NS"
+    )
+    try:
+        y_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}?interval=1m&range=1d"
+        res = requests.get(y_url, headers=headers, timeout=5)
+        if res.status_code == 200:
+            meta = res.json().get("chart", {}).get("result", [{}])[0].get("meta", {})
+            ltp = float(meta.get("regularMarketPrice") or 0.0)
+            prev = float(meta.get("chartPreviousClose") or meta.get("previousClose") or 0.0)
+            if ltp > 0 and prev > 0:
+                chg = ltp - prev
+                chg_pct = (chg / prev) * 100.0
+                return {"ltp": ltp, "chg": chg, "chg_pct": chg_pct}
+    except Exception:
+        pass
+    return {"ltp": 0.0, "chg": 0.0, "chg_pct": 0.0}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_nifty_top7_weights():
+    """Top 8 NIFTY 50 stocks by free-float market cap from NSE India, else factsheet values."""
+    url = "https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050"
+    for attempt in range(2):
+        try:
+            res = _get_nse_session(force_refresh=attempt > 0).get(url, timeout=8)
+            res.raise_for_status()
+            caps = {
+                row["symbol"]: float(row.get("ffmc") or 0)
+                for row in res.json().get("data", [])
+                if row.get("symbol") and row.get("symbol") != "NIFTY 50"
+            }
+            total = sum(caps.values())
+            if total > 0 and sum(1 for v in caps.values() if v > 0) >= 49:
+                top = sorted(caps.items(), key=lambda kv: kv[1], reverse=True)[:8]
+                return [(c, v / total * 100) for c, v in top], "live from NSE India (free-float market cap)"
+        except Exception:
+            pass
+    return list(NIFTY_FALLBACK_WEIGHTS.items()), f"NSE factsheet of {NIFTY_WEIGHTS_AS_OF} (live NSE call unavailable)"
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_ema9_vwap(symbol_code):
+    """9 EMA and session VWAP from Yahoo Finance 5-minute candles."""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(symbol_code)}.NS"
+    try:
+        res = requests.get(url, params={"interval": "5m", "range": "5d"},
+                           headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
+        res.raise_for_status()
+        result = res.json()["chart"]["result"][0]
+        quote = result["indicators"]["quote"][0]
+        df = pd.DataFrame(
+            {k: quote[k] for k in ("high", "low", "close", "volume")},
+            index=pd.to_datetime(result["timestamp"], unit="s", utc=True).tz_convert(IST),
+        ).dropna()
+        ema9 = float(df["close"].ewm(span=9, adjust=False).mean().iloc[-1])
+        day = df[df.index.date == df.index[-1].date()]
+        volume = day["volume"].sum()
+        typical = (day["high"] + day["low"] + day["close"]) / 3
+        vwap = float((typical * day["volume"]).sum() / volume) if volume > 0 else None
+        return {"ema9": ema9, "vwap": vwap}
+    except Exception:
+        return {"ema9": None, "vwap": None}
+
+
+def indicator_dots_html(ltp, levels):
+    dots = []
+    for key, label in (("ema9", "9 EMA"), ("vwap", "VWAP")):
+        level = levels.get(key)
+        if level is None or ltp <= 0:
+            color, tip = "#9CA3AF", f"{label}: not available"
+        else:
+            above = ltp >= level
+            color = "#16A34A" if above else "#DC2626"
+            tip = f"Price {'above' if above else 'below'} {label} (₹{level:,.2f})"
+        dots.append(
+            f'<span title="{tip}" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;">'
+            f'<span style="width:16px;height:16px;border-radius:50%;background:{color};'
+            f'box-shadow:0 0 6px {color}80;display:inline-block;"></span>{label}</span>'
+        )
+    return f'<div style="display:flex;gap:12px;flex-wrap:wrap;margin:2px 0 10px;">{"".join(dots)}</div>'
+
+
+def fetch_top7_heavyweights(symbol):
+    weights, note = {}, ""
+    if symbol.upper() == "NIFTY":
+        ranked, note = fetch_nifty_top7_weights()
+        weights = dict(ranked)
+        stocks = [(STOCK_DISPLAY_NAMES.get(c, c), c) for c, _ in ranked]
+    else:
+        stocks = INDEX_TOP_7_MAP.get(symbol.upper(), [])
+
+    def _load(stock):
+        name, code = stock
+        return {
+            "name": name, "code": code, "weight": weights.get(code), "weight_note": note,
+            "levels": fetch_ema9_vwap(code), **get_live_stock_quote(code),
+        }
+
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        return list(pool.map(_load, stocks))
+
+
+def _fetch_nse_all_indices():
+    """Fetch NSE allIndices dictionary keyed by uppercase index name."""
+    try:
+        sess = _get_nse_session()
+        url = "https://www.nseindia.com/api/allIndices"
+        res = sess.get(url, timeout=8)
+        if res.status_code in (401, 403):
+            sess = _get_nse_session(force_refresh=True)
+            res = sess.get(url, timeout=8)
+        if res.status_code == 200:
+            items = res.json().get("data", [])
+            return {str(it.get("index", "")).upper(): it for it in items if it.get("index")}
+    except Exception:
+        pass
+    return {}
+
+
+def _fetch_yf_quote(ticker):
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval=5m&range=1d"
+        res = requests.get(url, headers=headers, timeout=5)
+        if res.status_code == 200:
+            meta = res.json().get("chart", {}).get("result", [{}])[0].get("meta", {})
+            ltp = float(meta.get("regularMarketPrice") or 0.0)
+            prev = float(meta.get("chartPreviousClose") or meta.get("previousClose") or 0.0)
+            if ltp > 0 and prev > 0:
+                chg = ltp - prev
+                return {"ltp": ltp, "chg": chg, "chg_pct": (chg / prev) * 100.0}
+    except Exception:
+        pass
+    return {"ltp": 0.0, "chg": 0.0, "chg_pct": 0.0}
+
+
+def fetch_sectoral_positions():
+    """
+    Return current % position for:
+    Nifty Bank, FinNifty, Nifty IT, Nifty Consumer Durables, Nifty Energy, Nifty Oil & Gas, Nifty Auto.
+    """
+    nse_map = _fetch_nse_all_indices()
+    rows = []
+
+    def _resolve_sector(spec):
+        for nse_name in spec["nse_names"]:
+            hit = nse_map.get(nse_name.upper())
+            if hit:
+                ltp = float(hit.get("last") or 0.0)
+                chg = float(hit.get("variation") or 0.0)
+                pct = float(hit.get("percentChange") or 0.0)
+                return {"Sector": spec["label"], "Last Price": ltp, "Change": chg, "Change (%)": pct}
+
+        for gc in spec["groww_codes"]:
+            q = get_live_stock_quote(gc)
+            if q["ltp"] > 0:
+                return {"Sector": spec["label"], "Last Price": q["ltp"], "Change": q["chg"], "Change (%)": q["chg_pct"]}
+
+        for yt in spec["yf_tickers"]:
+            q = _fetch_yf_quote(yt)
+            if q["ltp"] > 0:
+                return {"Sector": spec["label"], "Last Price": q["ltp"], "Change": q["chg"], "Change (%)": q["chg_pct"]}
+
+        return {"Sector": spec["label"], "Last Price": 0.0, "Change": 0.0, "Change (%)": 0.0}
+
+    with ThreadPoolExecutor(max_workers=len(SECTOR_SPECS)) as pool:
+        ordered_futs = [pool.submit(_resolve_sector, spec) for spec in SECTOR_SPECS]
+        for fut in ordered_futs:
+            rows.append(fut.result())
+    return pd.DataFrame(rows)
+
+
+def fetch_advance_decline(index_label, nse_map=None, quote_cache=None):
+    """
+    Fetch Advances, Declines, Unchanged and A/D Ratio for:
+    NIFTY 50, BANKNIFTY, MIDCPNIFTY, FINNIFTY.
+    """
+    spec = ADV_DEC_INDEX_MAP.get(index_label, ADV_DEC_INDEX_MAP["NIFTY 50"])
+    if nse_map is None:
+        nse_map = _fetch_nse_all_indices()
+    for nse_name in spec["nse_names"]:
+        hit = nse_map.get(nse_name.upper())
+        if hit and ("advances" in hit or "declines" in hit):
+            adv = int(float(hit.get("advances") or 0))
+            dec = int(float(hit.get("declines") or 0))
+            unch = int(float(hit.get("unchanged") or 0))
+            if adv + dec + unch > 0:
+                ratio = round(adv / dec, 2) if dec > 0 else float(adv)
+                return {"index": index_label, "advances": adv, "declines": dec, "unchanged": unch, "ratio": ratio, "source": "NSE"}
+
+    constituents = spec["constituents"]
+    adv = dec = unch = 0
+    if quote_cache is not None:
+        quotes = [quote_cache.get(code, {"ltp": 0.0, "chg": 0.0}) for code in constituents]
+    else:
+        quotes = []
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futs = [pool.submit(get_live_stock_quote, code) for code in constituents]
+            for fut in as_completed(futs):
+                quotes.append(fut.result())
+
+    for q in quotes:
+        if q["ltp"] <= 0:
+            continue
+        if q["chg"] > 0:
+            adv += 1
+        elif q["chg"] < 0:
+            dec += 1
+        else:
+            unch += 1
+    ratio = round(adv / dec, 2) if dec > 0 else float(adv)
+    return {"index": index_label, "advances": adv, "declines": dec, "unchanged": unch, "ratio": ratio, "source": "Constituents"}
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_all_advance_declines():
+    """Fetch one-line Advance/Decline metrics for all 4 indices concurrently."""
+    order = ["NIFTY 50", "BANKNIFTY", "MIDCPNIFTY", "FINNIFTY"]
+    nse_map = _fetch_nse_all_indices()
+
+    missing_codes = set()
+    for idx_label in order:
+        spec = ADV_DEC_INDEX_MAP[idx_label]
+        found_nse = False
+        for nse_name in spec["nse_names"]:
+            hit = nse_map.get(nse_name.upper())
+            if hit and ("advances" in hit or "declines" in hit):
+                adv = int(float(hit.get("advances") or 0))
+                dec = int(float(hit.get("declines") or 0))
+                unch = int(float(hit.get("unchanged") or 0))
+                if adv + dec + unch > 0:
+                    found_nse = True
+                    break
+        if not found_nse:
+            missing_codes.update(spec["constituents"])
+
+    quote_cache = {}
+    if missing_codes:
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            futs = {pool.submit(get_live_stock_quote, code): code for code in sorted(missing_codes)}
+            for fut in as_completed(futs):
+                code = futs[fut]
+                quote_cache[code] = fut.result()
+
+    return [fetch_advance_decline(idx_label, nse_map=nse_map, quote_cache=quote_cache) for idx_label in order]
+
+
+# ---------------------------------------------------------------------------
+# MCX Commodities Persistence & Option Chain Fetchers
+# ---------------------------------------------------------------------------
+def insert_mcx_to_sqlite(commodity, record):
+    """Upsert an hourly MCX commodity option chain snapshot into SQLite."""
+    date_str = record.get("date") or datetime.now(IST).strftime("%Y-%m-%d")
+    time_str = record.get("time", "")
+    comm_up = commodity.upper()
+    expiry_date = record.get("expiry_date", "")
+    fut_symbol = record.get("fut_symbol", "")
+    spot_price = float(record.get("spot_price", 0.0) or 0.0)
+    ce_oi = int(record.get("total_ce_oi", 0) or 0)
+    pe_oi = int(record.get("total_pe_oi", 0) or 0)
+    diff_oi = pe_oi - ce_oi
+    pcr = float(record.get("pcr", 0.0) or 0.0)
+    source = str(record.get("source", ""))
+
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_FILE, timeout=15)
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id FROM mcx_options_data
+                WHERE date = ? AND time = ? AND commodity = ?
+                LIMIT 1
+                """,
+                (date_str, time_str, comm_up),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                cursor.execute(
+                    """
+                    UPDATE mcx_options_data
+                    SET expiry_date = ?, fut_symbol = ?, spot_price = ?,
+                        total_ce_oi = ?, total_pe_oi = ?, pcr = ?, diff_ce_pe = ?, source = ?
+                    WHERE id = ?
+                    """,
+                    (expiry_date, fut_symbol, spot_price, ce_oi, pe_oi, pcr, diff_oi, source, existing[0]),
+                )
+            else:
+                cursor.execute(
+                    """
+                    INSERT INTO mcx_options_data (
+                        date, time, commodity, expiry_date, fut_symbol, spot_price,
+                        total_ce_oi, total_pe_oi, pcr, diff_ce_pe, source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        date_str, time_str, comm_up, expiry_date, fut_symbol, spot_price,
+                        ce_oi, pe_oi, pcr, diff_oi, source,
+                    ),
+                )
+            conn.commit()
+            conn.close()
+        return True, "Success"
+    except Exception as e:
+        return False, str(e)
+
+
+def fetch_mcx_from_sqlite(date_str, commodity=None):
+    if not os.path.exists(DB_FILE):
+        return []
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_FILE, timeout=15)
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            if commodity and commodity != "ALL":
+                cursor.execute(
+                    """
+                    SELECT date, time, commodity, expiry_date, fut_symbol, spot_price,
+                           total_ce_oi, total_pe_oi, pcr, diff_ce_pe, source
+                    FROM mcx_options_data
+                    WHERE date = ? AND commodity = ?
+                    ORDER BY time ASC
+                    """,
+                    (date_str, commodity.upper()),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT date, time, commodity, expiry_date, fut_symbol, spot_price,
+                           total_ce_oi, total_pe_oi, pcr, diff_ce_pe, source
+                    FROM mcx_options_data
+                    WHERE date = ?
+                    ORDER BY commodity ASC, time ASC
+                    """,
+                    (date_str,),
+                )
+            rows = cursor.fetchall()
+            conn.close()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
+
+
+def fetch_mcx_contract_metadata(force_refresh=False):
+    """
+    Download and parse Dhan's public scrip master CSV (no credentials needed)
+    to resolve active MCX option expiry dates and underlying futures security IDs
+    for GOLD, GOLDM, SILVER, SILVERM, CRUDEOIL, CRUDEOILM, NATURALGAS, NATGASMINI.
+    Cached for 6 hours in memory.
+    """
+    now_ts = time.time()
+    with MCX_CACHE_LOCK:
+        if not force_refresh and MCX_CONTRACT_CACHE["data"] and (now_ts - MCX_CONTRACT_CACHE["ts"] < 21600):
+            return dict(MCX_CONTRACT_CACHE["data"])
+
+    targets = {c["symbol"] for c in MCX_COMMODITIES}
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    futs_by_sym = {t: [] for t in targets}
+    opt_exps_by_sym = {t: set() for t in targets}
+
+    try:
+        res = requests.get("https://images.dhan.co/api-data/api-scrip-master.csv", timeout=20)
+        if res.status_code == 200 and res.text:
+            reader = csv.DictReader(io.StringIO(res.text))
+            for row in reader:
+                if row.get("SEM_EXM_EXCH_ID") != "MCX":
+                    continue
+                tsym = str(row.get("SEM_TRADING_SYMBOL", ""))
+                prefix = tsym.split("-")[0].upper() if "-" in tsym else ""
+                if prefix not in targets:
+                    continue
+                exp_raw = str(row.get("SEM_EXPIRY_DATE", "")).strip()
+                exp_iso = exp_raw[:10] if len(exp_raw) >= 10 else ""
+                if not exp_iso or exp_iso < today_str:
+                    continue
+                inst = str(row.get("SEM_INSTRUMENT_NAME", "")).strip().upper()
+                if inst == "FUTCOM":
+                    futs_by_sym[prefix].append((exp_iso, str(row.get("SEM_SMST_SECURITY_ID", "")).strip(), tsym))
+                elif inst == "OPTFUT":
+                    opt_exps_by_sym[prefix].add(exp_iso)
+    except Exception:
+        with MCX_CACHE_LOCK:
+            if MCX_CONTRACT_CACHE["data"]:
+                return dict(MCX_CONTRACT_CACHE["data"])
+        return {}
+
+    meta = {}
+    for c in MCX_COMMODITIES:
+        sym = c["symbol"]
+        futs = sorted(futs_by_sym[sym], key=lambda x: x[0])
+        opt_exps = sorted(opt_exps_by_sym[sym])
+        nearest_fut = futs[0] if futs else (None, None, "")
+        meta[sym] = {
+            "symbol": sym,
+            "label": c["label"],
+            "yf_ticker": c["yf_ticker"],
+            "option_expiry": opt_exps[0] if opt_exps else (nearest_fut[0] or ""),
+            "option_expiries": opt_exps,
+            "fut_expiry": nearest_fut[0] or "",
+            "fut_security_id": nearest_fut[1] or "",
+            "fut_symbol": nearest_fut[2] or "",
+        }
+
+    with MCX_CACHE_LOCK:
+        MCX_CONTRACT_CACHE["ts"] = now_ts
+        MCX_CONTRACT_CACHE["data"] = dict(meta)
+    return meta
+
+
+def _fetch_dhan_mcx_option_chain(fut_sec_id, expiry_iso, dhan_cfg):
+    """Query DhanHQ v2 Option Chain API for an MCX commodity futures underlying."""
+    if not dhan_cfg or not fut_sec_id or not expiry_iso:
+        return None, "Dhan credentials or contract ID missing"
+    url = "https://api.dhan.co/v2/optionchain"
+    headers = {
+        "Content-Type": "application/json",
+        "client-id": dhan_cfg["client_id"],
+        "access-token": dhan_cfg["access_token"],
+    }
+    payload = {
+        "UnderlyingScrip": int(fut_sec_id),
+        "UnderlyingSeg": "MCX_COMM",
+        "Expiry": expiry_iso,
+    }
+    try:
+        res = requests.post(url, headers=headers, json=payload, timeout=12)
+        if res.status_code != 200:
+            err_detail = ""
+            try:
+                err_json = res.json() or {}
+                err_detail = err_json.get("errorMessage") or err_json.get("message") or ""
+            except Exception:
+                err_detail = (res.text or "").strip()[:120]
+            suffix = f": {err_detail}" if err_detail else ""
+            return None, f"Dhan HTTP {res.status_code}{suffix}"
+        body = res.json() or {}
+        data = body.get("data") or body
+        oc_map = data.get("oc") or {}
+        if not isinstance(oc_map, dict) or not oc_map:
+            return None, "Empty Dhan option chain"
+        total_ce = 0
+        total_pe = 0
+        for strike_node in oc_map.values():
+            if not isinstance(strike_node, dict):
+                continue
+            ce = strike_node.get("ce") or {}
+            pe = strike_node.get("pe") or {}
+            total_ce += int(ce.get("oi") or ce.get("open_interest") or 0)
+            total_pe += int(pe.get("oi") or pe.get("open_interest") or 0)
+        spot_price = float(data.get("last_price") or 0.0)
+        pcr = round(total_pe / total_ce, 4) if total_ce > 0 else 0.0
+        return {
+            "spot_price": spot_price,
+            "total_ce_oi": total_ce,
+            "total_pe_oi": total_pe,
+            "diff_ce_pe": total_pe - total_ce,
+            "pcr": pcr,
+            "source": "DhanHQ",
+        }, None
+    except Exception as e:
+        return None, str(e)
+
+
+def _fetch_mcxlib_option_chain(symbol, expiry_iso):
+    """Best-effort optional fallback using mcxlib if installed and MCX allows the request."""
+    try:
+        import mcxlib  # type: ignore
+    except ImportError:
+        return None, "mcxlib not installed"
+    if not expiry_iso:
+        return None, "Missing expiry"
+    try:
+        exp_dt = datetime.strptime(expiry_iso, "%Y-%m-%d")
+        exp_mcx = exp_dt.strftime("%d%b%Y").upper()
+        df_oc = mcxlib.get_option_chain(commodity=symbol, expiry=exp_mcx)
+        if df_oc is None or df_oc.empty:
+            return None, "Empty mcxlib response"
+        ce_col = "CE_OpenInterest" if "CE_OpenInterest" in df_oc.columns else None
+        pe_col = "PE_OpenInterest" if "PE_OpenInterest" in df_oc.columns else None
+        if not ce_col or not pe_col:
+            return None, "Unexpected mcxlib columns"
+        total_ce = int(pd.to_numeric(df_oc[ce_col], errors="coerce").fillna(0).sum())
+        total_pe = int(pd.to_numeric(df_oc[pe_col], errors="coerce").fillna(0).sum())
+        spot_price = 0.0
+        if "UnderlyingValue" in df_oc.columns:
+            vals = pd.to_numeric(df_oc["UnderlyingValue"], errors="coerce").dropna()
+            if not vals.empty:
+                spot_price = float(vals.iloc[0])
+        pcr = round(total_pe / total_ce, 4) if total_ce > 0 else 0.0
+        return {
+            "spot_price": spot_price,
+            "total_ce_oi": total_ce,
+            "total_pe_oi": total_pe,
+            "diff_ce_pe": total_pe - total_ce,
+            "pcr": pcr,
+            "source": "mcxlib",
+        }, None
+    except Exception as e:
+        return None, str(e)
+
+
+def collect_mcx_commodities_once(target_symbols=None):
+    """
+    Fetch hourly Option Chain OI for the 8 MCX commodities and save to SQLite.
+    Returns (saved_count, status_summary).
+    """
+    now_ist = datetime.now(IST)
+    date_str = now_ist.strftime("%Y-%m-%d")
+    hour_str = now_ist.strftime("%H:00:00")
+    meta_map = fetch_mcx_contract_metadata()
+    dhan_cfg = get_dhan_secrets()
+
+    specs = [c for c in MCX_COMMODITIES if (not target_symbols or c["symbol"] in target_symbols)]
+    saved = 0
+    errors = []
+
+    for idx, spec in enumerate(specs):
+        sym = spec["symbol"]
+        meta = meta_map.get(sym, {})
+        expiry_iso = meta.get("option_expiry", "")
+        fut_sec_id = meta.get("fut_security_id", "")
+        fut_symbol = meta.get("fut_symbol", "")
+
+        oc_res = None
+        err = None
+        if dhan_cfg:
+            if idx > 0:
+                time.sleep(3.1)  # Dhan optionchain rate limit: max 1 req / 3s
+            oc_res, err = _fetch_dhan_mcx_option_chain(fut_sec_id, expiry_iso, dhan_cfg)
+        else:
+            oc_res, err = _fetch_mcxlib_option_chain(sym, expiry_iso)
+
+        if oc_res:
+            spot_val = oc_res["spot_price"]
+            if spot_val <= 0:
+                spot_val = _fetch_yf_quote(spec["yf_ticker"]).get("ltp", 0.0)
+            rec = {
+                "date": date_str,
+                "time": hour_str,
+                "commodity": sym,
+                "expiry_date": expiry_iso,
+                "fut_symbol": fut_symbol,
+                "spot_price": spot_val,
+                "total_ce_oi": oc_res["total_ce_oi"],
+                "total_pe_oi": oc_res["total_pe_oi"],
+                "pcr": oc_res["pcr"],
+                "source": oc_res["source"],
+            }
+            ok, _ = insert_mcx_to_sqlite(sym, rec)
+            if ok:
+                saved += 1
+        elif err:
+            errors.append(f"{sym}: {err}")
+
+    if saved > 0:
+        msg = f"Saved {saved}/8 MCX hourly snapshots ({hour_str} IST)"
+    elif not dhan_cfg:
+        msg = "Awaiting Dhan MCX credentials (MCX India blocks direct scraping with HTTP 403)"
+    else:
+        msg = f"MCX fetch returned 0 snapshots ({'; '.join(errors[:2])})"
+    return saved, msg
+
+
+def _save_opening_range_sqlite(date_str, range_high, range_low):
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_FILE, timeout=15)
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO nifty_opening_range (date, range_high, range_low, computed_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(date) DO UPDATE SET
+                range_high = excluded.range_high,
+                range_low = excluded.range_low,
+                computed_at = excluded.computed_at
+            """,
+            (date_str, float(range_high), float(range_low), datetime.now(IST).strftime("%H:%M:%S")),
+        )
+        conn.commit()
+        conn.close()
+
+
+def _load_opening_range_sqlite(date_str):
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_FILE, timeout=15)
+        cursor = conn.cursor()
+        cursor.execute("SELECT range_high, range_low FROM nifty_opening_range WHERE date = ?", (date_str,))
+        row = cursor.fetchone()
+        conn.close()
+    if row:
+        return float(row[0]), float(row[1])
+    return None, None
+
+
+def _fetch_nifty_915_945_candles():
+    """Fetch today's 9:15 AM - 9:45 AM IST High/Low for Nifty 50 using Yahoo Finance or Groww intraday."""
+    today_ist = datetime.now(IST).date()
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    # Source 1: Yahoo Finance 5m/1m intraday for ^NSEI
+    for interval in ("1m", "5m"):
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval={interval}&range=1d"
+            res = requests.get(url, headers=headers, timeout=6)
+            if res.status_code == 200:
+                result = res.json().get("chart", {}).get("result", [])
+                if result:
+                    timestamps = result[0].get("timestamp", [])
+                    quote = result[0].get("indicators", {}).get("quote", [{}])[0]
+                    highs = quote.get("high", [])
+                    lows = quote.get("low", [])
+                    w_highs, w_lows = [], []
+                    for ts, h, l in zip(timestamps, highs, lows):
+                        if h is None or l is None:
+                            continue
+                        dt = datetime.fromtimestamp(ts, tz=IST)
+                        if dt.date() == today_ist and dtime(9, 15) <= dt.time() < dtime(9, 45):
+                            w_highs.append(float(h))
+                            w_lows.append(float(l))
+                    if w_highs and w_lows:
+                        return max(w_highs), min(w_lows)
+        except Exception:
+            pass
+
+    # Source 2: Groww daily intraday chart for NIFTY
+    try:
+        g_url = "https://groww.in/v1/api/charting_service/v2/chart/exchange/NSE/segment/CASH/NIFTY/daily?intervalInMinutes=5"
+        res = requests.get(g_url, headers=headers, timeout=6)
+        if res.status_code == 200:
+            candles = res.json().get("candles", [])
+            w_highs, w_lows = [], []
+            for c in candles:
+                if len(c) < 4:
+                    continue
+                ts = c[0] / 1000.0 if c[0] > 10_000_000_000 else float(c[0])
+                dt = datetime.fromtimestamp(ts, tz=IST)
+                if dt.date() == today_ist and dtime(9, 15) <= dt.time() < dtime(9, 45):
+                    w_highs.append(float(c[2]))
+                    w_lows.append(float(c[3]))
+            if w_highs and w_lows:
+                return max(w_highs), min(w_lows)
+    except Exception:
+        pass
+    return None, None
+
+
+def get_nifty_915_945_range_status(current_spot=None):
+    """
+    Determine whether Nifty 50 spot is ABOVE, BELOW, or IN-BETWEEN
+    today's 9:15 AM - 9:45 AM IST spot price range.
+    """
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    if not current_spot or current_spot <= 0:
+        current_spot = get_live_stock_quote("NIFTY").get("ltp", 0.0)
+
+    r_high, r_low = _load_opening_range_sqlite(today_str)
+    if (r_high is None or r_low is None) or now_ist.time() < dtime(9, 46):
+        fetched_high, fetched_low = _fetch_nifty_915_945_candles()
+        if fetched_high is not None and fetched_low is not None:
+            r_high, r_low = fetched_high, fetched_low
+            if now_ist.time() >= dtime(9, 45):
+                _save_opening_range_sqlite(today_str, r_high, r_low)
+
+    if r_high is None or r_low is None or current_spot <= 0:
+        return {
+            "status": "UNAVAILABLE",
+            "spot": current_spot or 0.0,
+            "range_high": r_high,
+            "range_low": r_low,
+            "detail": "9:15 AM - 9:45 AM Nifty 50 intraday range not available yet.",
+        }
+
+    if now_ist.time() < dtime(9, 45) and now_ist.weekday() < 5 and today_str not in NSE_HOLIDAYS:
+        status = "FORMING"
+    elif current_spot > r_high:
+        status = "ABOVE"
+    elif current_spot < r_low:
+        status = "BELOW"
+    else:
+        status = "IN-BETWEEN"
+
+    return {
+        "status": status,
+        "spot": float(current_spot),
+        "range_high": float(r_high),
+        "range_low": float(r_low),
+        "detail": "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Data Processing & Formatting for Trending OI Tables
+# ---------------------------------------------------------------------------
+def resample_by_interval(df, timeframe_str):
+    if df is None or df.empty or not timeframe_str or timeframe_str == "Manual":
+        return df if df is not None else pd.DataFrame()
+
+    tf_map = {
+        "3 min": 3, "5 min": 5, "10 min": 10,
+        "15 min": 15, "30 min": 30, "60 min": 60,
+    }
+    minutes = tf_map.get(timeframe_str)
+    if not minutes:
+        return df
+
+    df_work = df.copy()
+    time_col = "Time" if "Time" in df_work.columns else ("time" if "time" in df_work.columns else None)
+    if not time_col:
+        return df_work
+
+    date_col = "Date" if "Date" in df_work.columns else ("date" if "date" in df_work.columns else None)
+    if date_col:
+        combined = df_work[date_col].astype(str).str.strip() + " " + df_work[time_col].astype(str).str.strip()
+        dt_series = pd.to_datetime(combined, format="%Y-%m-%d %H:%M:%S", errors="coerce")
+        if dt_series.isna().all():
+            dt_series = pd.to_datetime(combined, errors="coerce")
+    else:
+        dt_series = pd.to_datetime(df_work[time_col], format="%H:%M:%S", errors="coerce")
+        if dt_series.isna().all():
+            dt_series = pd.to_datetime(df_work[time_col], errors="coerce")
+
+    if dt_series.isna().all():
+        return df_work
+
+    df_work["_interval_bin"] = dt_series.dt.floor(f"{minutes}min")
+    resampled = df_work.groupby("_interval_bin", as_index=False).last()
+    return resampled.drop(columns=["_interval_bin"], errors="ignore")
+
+
+def format_diff_symbol(diff_val):
+    diff_int = int(diff_val)
+    if diff_int > 0:
+        return f"▲ +{diff_int:,}"
+    if diff_int < 0:
+        return f"▼ {diff_int:,}"
+    return "● 0"
+
+
+def _combine_date_time_series(df_in):
+    """Combine date + time columns into 'YYYY-MM-DD HH:MM:SS' strings."""
+    time_raw = (
+        df_in["Time"].astype(str)
+        if "Time" in df_in.columns
+        else df_in.get("time", pd.Series([""] * len(df_in))).astype(str)
+    )
+    if "Date" in df_in.columns or "date" in df_in.columns:
+        date_raw = (df_in["Date"] if "Date" in df_in.columns else df_in["date"]).astype(str).str.strip()
+        combined = []
+        for d_val, t_val in zip(date_raw, time_raw):
+            t_clean = t_val.strip()
+            if d_val and d_val not in ("None", "nan") and not t_clean.startswith(d_val):
+                combined.append(f"{d_val} {t_clean}".strip())
+            else:
+                combined.append(t_clean)
+        return pd.Series(combined, index=df_in.index)
+    return time_raw
+
+
+def build_trending_oi_df(records, timeframe_str):
+    """
+    Build clean dataframe with exact columns:
+    Time (with Date), Total CE OI, Total PE OI, Diff in OI, Expiry Date
+    """
+    cols = ["Time", "Total CE OI", "Total PE OI", "Diff in OI", "Expiry Date"]
+    if not records:
+        return pd.DataFrame(columns=cols)
+
+    df_raw = pd.DataFrame(records)
+    df_res = resample_by_interval(df_raw, timeframe_str)
+    if df_res.empty:
+        return pd.DataFrame(columns=cols)
+
+    time_series = _combine_date_time_series(df_res)
+    ce_series = pd.to_numeric(
+        df_res["Total CE OI"] if "Total CE OI" in df_res.columns else df_res.get("total_ce_oi", 0),
+        errors="coerce",
+    ).fillna(0).astype(int)
+    pe_series = pd.to_numeric(
+        df_res["Total PE OI"] if "Total PE OI" in df_res.columns else df_res.get("total_pe_oi", 0),
+        errors="coerce",
+    ).fillna(0).astype(int)
+    exp_series = df_res["Expiry Date"] if "Expiry Date" in df_res.columns else df_res.get("expiry_date", "")
+
+    diff_numeric = pe_series - ce_series
+    out = pd.DataFrame(
+        {
+            "Time": time_series,
+            "Total CE OI": ce_series,
+            "Total PE OI": pe_series,
+            "Diff in OI": [format_diff_symbol(v) for v in diff_numeric],
+            "Expiry Date": exp_series,
+        }
+    )
+    # Latest entry on top
+    return out.sort_values("Time", ascending=False, kind="stable").reset_index(drop=True)
+
+
+def _apply_styler_map(styler, func, subset):
+    if hasattr(styler, "map"):
+        return styler.map(func, subset=subset)
+    return styler.applymap(func, subset=subset)
+
+
+def get_trending_oi_column_config():
+    return {
+        "Time": st.column_config.TextColumn("Time (Date & IST)", alignment="left", width="medium"),
+        "Total CE OI": st.column_config.NumberColumn("Total CE OI", format="%,d", alignment="right", width="medium"),
+        "Total PE OI": st.column_config.NumberColumn("Total PE OI", format="%,d", alignment="right", width="medium"),
+        "Diff in OI": st.column_config.TextColumn("Diff in OI (PE − CE)", alignment="right", width="medium"),
+        "Expiry Date": st.column_config.TextColumn("Expiry Date", alignment="center", width="small"),
+    }
+
+
+def style_trending_oi_table(df_in):
+    if df_in.empty:
+        return df_in
+
+    def _color_diff(val):
+        s = str(val)
+        if s.startswith("▲"):
+            return "color: #15803D; background-color: #DCFCE7; font-weight: 800;"
+        if s.startswith("▼"):
+            return "color: #B91C1C; background-color: #FEE2E2; font-weight: 800;"
+        return "color: #374151; background-color: #F3F4F6; font-weight: 700;"
+
+    try:
+        styler = df_in.style
+        styler = _apply_styler_map(
+            styler, lambda _: "font-weight: 700; color: #111827; background-color: #F9FAFB;", subset=["Time"]
+        )
+        styler = _apply_styler_map(
+            styler, lambda _: "font-weight: 700; color: #991B1B; background-color: #FFF5F5;", subset=["Total CE OI"]
+        )
+        styler = _apply_styler_map(
+            styler, lambda _: "font-weight: 700; color: #1E3A8A; background-color: #EFF6FF;", subset=["Total PE OI"]
+        )
+        styler = _apply_styler_map(styler, _color_diff, subset=["Diff in OI"])
+        styler = _apply_styler_map(
+            styler, lambda _: "font-weight: 700; color: #374151; background-color: #F9FAFB;", subset=["Expiry Date"]
+        )
+        return styler
+    except Exception:
+        return df_in
+
+
+def get_sector_column_config():
+    return {
+        "Sector": st.column_config.TextColumn("Sector", alignment="left", width="medium"),
+        "Last Price": st.column_config.NumberColumn("Last Price", format="%,.2f", alignment="right"),
+        "Change": st.column_config.NumberColumn("Change", format="%+,.2f", alignment="right"),
+        "Change (%)": st.column_config.NumberColumn("Change (%)", format="%+.2f%%", alignment="right"),
+        "Status": st.column_config.TextColumn("Status", alignment="center"),
+    }
+
+
+def style_sector_table(df_in):
+    if df_in.empty:
+        return df_in
+
+    df_disp = df_in.copy()
+    df_disp["Status"] = df_disp["Change (%)"].apply(
+        lambda v: "▲ Bullish" if v > 0 else ("▼ Bearish" if v < 0 else "● Flat")
+    )
+
+    def _color_pct(val):
+        if isinstance(val, str):
+            if val.startswith("▲"):
+                return "color: #15803D; background-color: #DCFCE7; font-weight: 800;"
+            if val.startswith("▼"):
+                return "color: #B91C1C; background-color: #FEE2E2; font-weight: 800;"
+            return "color: #4B5563; font-weight: 700;"
+        try:
+            num = float(val)
+            if num > 0:
+                return "color: #15803D; font-weight: 700;"
+            if num < 0:
+                return "color: #B91C1C; font-weight: 700;"
+        except Exception:
+            pass
+        return "color: #4B5563; font-weight: 700;"
+
+    try:
+        styler = df_disp.style
+        styler = _apply_styler_map(
+            styler, lambda _: "font-weight: 700; color: #111827;", subset=["Sector", "Last Price"]
+        )
+        return _apply_styler_map(styler, _color_pct, subset=["Change", "Change (%)", "Status"])
+    except Exception:
+        return df_disp
+
+
+def build_mcx_summary_df(meta_map, records, yf_quotes=None):
+    """Build all-8 MCX commodities latest hourly snapshot table with Expiry Dates."""
+    latest_by_comm = {}
+    for r in records:
+        c = str(r.get("commodity", "")).upper()
+        if c:
+            latest_by_comm[c] = r  # sorted ascending by time, so last wins
+
+    rows = []
+    for spec in MCX_COMMODITIES:
+        sym = spec["symbol"]
+        meta = meta_map.get(sym, {})
+        rec = latest_by_comm.get(sym, {})
+        ce_oi = int(rec.get("total_ce_oi", 0) or 0)
+        pe_oi = int(rec.get("total_pe_oi", 0) or 0)
+        diff_oi = pe_oi - ce_oi
+        pcr = float(rec.get("pcr", 0.0) or 0.0)
+        exp_date = rec.get("expiry_date") or meta.get("option_expiry") or "--"
+        dt_str = f"{rec['date']} {rec['time']}" if rec.get("date") and rec.get("time") else "--"
+        spot_val = float(rec.get("spot_price", 0.0) or 0.0)
+        if spot_val <= 0 and yf_quotes:
+            spot_val = float(yf_quotes.get(spec["yf_ticker"], 0.0) or 0.0)
+
+        rows.append(
+            {
+                "Commodity": MCX_SYMBOL_LABELS[sym],
+                "Expiry Date": exp_date,
+                "Time": dt_str,
+                "Ref / Fut Price": spot_val,
+                "Total CE OI": ce_oi,
+                "Total PE OI": pe_oi,
+                "Diff in OI": format_diff_symbol(diff_oi) if (ce_oi > 0 or pe_oi > 0) else "--",
+                "PCR": pcr,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def build_mcx_hourly_df(records):
+    """Build hourly MCX option chain OI history dataframe with Date + Hour and Expiry Date."""
+    cols = ["Time", "Commodity", "Expiry Date", "Ref / Fut Price", "Total CE OI", "Total PE OI", "Diff in OI", "PCR"]
+    if not records:
+        return pd.DataFrame(columns=cols)
+
+    rows = []
+    for r in records:
+        sym = str(r.get("commodity", "")).upper()
+        ce_oi = int(r.get("total_ce_oi", 0) or 0)
+        pe_oi = int(r.get("total_pe_oi", 0) or 0)
+        diff_oi = pe_oi - ce_oi
+        rows.append(
+            {
+                "Time": f"{r.get('date', '')} {r.get('time', '')}".strip(),
+                "Commodity": MCX_SYMBOL_LABELS.get(sym, sym),
+                "Expiry Date": r.get("expiry_date", "") or "--",
+                "Ref / Fut Price": float(r.get("spot_price", 0.0) or 0.0),
+                "Total CE OI": ce_oi,
+                "Total PE OI": pe_oi,
+                "Diff in OI": format_diff_symbol(diff_oi),
+                "PCR": float(r.get("pcr", 0.0) or 0.0),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def get_mcx_column_config():
+    return {
+        "Commodity": st.column_config.TextColumn("Commodity", alignment="left", width="medium"),
+        "Expiry Date": st.column_config.TextColumn("Expiry Date", alignment="center", width="small"),
+        "Time": st.column_config.TextColumn("Time (Date & Hourly IST)", alignment="left", width="medium"),
+        "Ref / Fut Price": st.column_config.NumberColumn("Ref / Fut Price", format="%,.2f", alignment="right"),
+        "Total CE OI": st.column_config.NumberColumn("Total CE OI", format="%,d", alignment="right"),
+        "Total PE OI": st.column_config.NumberColumn("Total PE OI", format="%,d", alignment="right"),
+        "Diff in OI": st.column_config.TextColumn("Diff in OI (PE − CE)", alignment="right"),
+        "PCR": st.column_config.NumberColumn("PCR", format="%.2f", alignment="right"),
+    }
+
+
+def style_mcx_table(df_in):
+    if df_in.empty:
+        return df_in
+
+    def _color_diff(val):
+        s = str(val)
+        if s.startswith("▲"):
+            return "color: #15803D; background-color: #DCFCE7; font-weight: 800;"
+        if s.startswith("▼"):
+            return "color: #B91C1C; background-color: #FEE2E2; font-weight: 800;"
+        return "color: #4B5563; background-color: #F3F4F6; font-weight: 700;"
+
+    try:
+        styler = df_in.style
+        styler = _apply_styler_map(
+            styler, lambda _: "font-weight: 700; color: #111827;", subset=["Commodity", "Time", "Ref / Fut Price", "PCR"]
+        )
+        styler = _apply_styler_map(
+            styler, lambda _: "font-weight: 700; color: #7F1D1D; background-color: #FEF2F2;", subset=["Expiry Date"]
+        )
+        styler = _apply_styler_map(
+            styler, lambda _: "font-weight: 700; color: #991B1B; background-color: #FFF5F5;", subset=["Total CE OI"]
+        )
+        styler = _apply_styler_map(
+            styler, lambda _: "font-weight: 700; color: #1E3A8A; background-color: #EFF6FF;", subset=["Total PE OI"]
+        )
+        styler = _apply_styler_map(styler, _color_diff, subset=["Diff in OI"])
+        return styler
+    except Exception:
+        return df_in
+
+
+# ---------------------------------------------------------------------------
+# Google Sheets Auto-Sync (Mon-Fri 9:30 AM - 3:00 PM IST)
+# ---------------------------------------------------------------------------
+def _get_gspread_client(gs_cfg):
+    if gspread is None or GoogleCredentials is None:
+        return None, "Install gspread and google-auth to enable Google Sheets sync."
+    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+    creds_json = gs_cfg.get("credentials_json")
+    creds_file = gs_cfg.get("credentials_file")
+
+    try:
+        if creds_json:
+            info = json.loads(creds_json) if isinstance(creds_json, str) else dict(creds_json)
+            creds = GoogleCredentials.from_service_account_info(info, scopes=scopes)
+        elif creds_file:
+            candidate_paths = []
+            primary_path = creds_file if os.path.isabs(creds_file) else os.path.join(BASE_DIR, creds_file)
+            candidate_paths.append(primary_path)
+            local_fallback = os.path.join(BASE_DIR, os.path.basename(creds_file))
+            if local_fallback not in candidate_paths:
+                candidate_paths.append(local_fallback)
+
+            creds = None
+            last_err = None
+            for p in candidate_paths:
+                if os.path.exists(p):
+                    try:
+                        creds = GoogleCredentials.from_service_account_file(p, scopes=scopes)
+                        break
+                    except Exception as ex:
+                        last_err = ex
+            if creds is None:
+                return None, f"Service account file unreadable/not found: {last_err or primary_path}"
+        else:
+            return None, "No Google Service Account credentials configured."
+        return gspread.authorize(creds), None
+    except Exception as e:
+        return None, str(e)
+
+
+def sync_tables_to_gsheets(symbol=None, date_str=None, timeframe=None):
+    """
+    Sync the 3 Trending OI tables (Current Week, Next Week, Current Month)
+    to dedicated tabs in the configured Google Sheet.
+    """
+    gs_cfg = get_google_sheets_secrets()
+    if not gs_cfg:
+        return False, "Google Sheets not configured in .streamlit/secrets.toml"
+
+    client, err = _get_gspread_client(gs_cfg)
+    if err:
+        return False, err
+
+    target_symbol = (symbol or gs_cfg["sync_symbol"]).upper()
+    target_date = date_str or datetime.now(IST).strftime("%Y-%m-%d")
+    target_tf = timeframe or gs_cfg["sync_timeframe"]
+
+    try:
+        spreadsheet = client.open_by_key(gs_cfg["spreadsheet_id"])
+    except Exception as e:
+        return False, f"Cannot open spreadsheet: {e}"
+
+    synced_tabs = []
+    for exp_type, tab_name, _ in EXPIRY_TYPES:
+        records = fetch_from_sqlite_historical(target_symbol, target_date, expiry_type=exp_type)
+        df_table = build_trending_oi_df(records, target_tf)
+
+        try:
+            ws = spreadsheet.worksheet(tab_name)
+        except gspread.WorksheetNotFound:
+            ws = spreadsheet.add_worksheet(title=tab_name, rows=300, cols=10)
+
+        headers = ["Date", "Time", "Total CE OI", "Total PE OI", "Diff in OI", "Expiry Date"]
+        existing_rows = []
+        try:
+            all_vals = ws.get_all_values()
+            if all_vals and len(all_vals) > 1:
+                has_date_col = (all_vals[0][0].strip().lower() == "date")
+                if has_date_col:
+                    existing_rows = [r for r in all_vals[1:] if len(r) >= 6 and str(r[0]).strip() != target_date]
+        except Exception:
+            existing_rows = []
+
+        today_rows = []
+        for _, r in df_table.iterrows():
+            raw_time = str(r["Time"]).strip()
+            gs_time = raw_time.split()[-1] if " " in raw_time else raw_time
+            today_rows.append(
+                [
+                    target_date,
+                    gs_time,
+                    int(r["Total CE OI"]),
+                    int(r["Total PE OI"]),
+                    str(r["Diff in OI"]),
+                    str(r["Expiry Date"]),
+                ]
+            )
+
+        combined_rows = existing_rows + today_rows
+        combined_rows.sort(key=lambda row: (str(row[0]), str(row[1])))
+        rows_values = [headers] + combined_rows
+
+        ws.clear()
+        ws.update(range_name="A1", values=rows_values, value_input_option="USER_ENTERED")
+
+        # Format header & color-code Diff in OI cells (Column E)
+        format_requests = [
+            {
+                "range": "A1:F1",
+                "format": {
+                    "backgroundColor": {"red": 0.99, "green": 0.93, "blue": 0.93},
+                    "textFormat": {"bold": True, "foregroundColor": {"red": 0.5, "green": 0.11, "blue": 0.11}},
+                },
+            }
+        ]
+        for row_idx, row_vals in enumerate(rows_values[1:], start=2):
+            diff_str = str(row_vals[4])
+            if diff_str.startswith("▲"):
+                fmt = {
+                    "backgroundColor": {"red": 0.86, "green": 0.99, "blue": 0.91},
+                    "textFormat": {"bold": True, "foregroundColor": {"red": 0.08, "green": 0.5, "blue": 0.24}},
+                }
+            elif diff_str.startswith("▼"):
+                fmt = {
+                    "backgroundColor": {"red": 1.0, "green": 0.89, "blue": 0.89},
+                    "textFormat": {"bold": True, "foregroundColor": {"red": 0.73, "green": 0.11, "blue": 0.11}},
+                }
+            else:
+                fmt = {"textFormat": {"bold": True}}
+            format_requests.append({"range": f"E{row_idx}", "format": fmt})
+
+        try:
+            ws.batch_format(format_requests)
+        except Exception:
+            pass
+        synced_tabs.append(f"{tab_name} ({len(rows_values) - 1} rows)")
+
+    return True, f"Synced {target_symbol} [{target_date}]: " + ", ".join(synced_tabs)
+
+
+# ---------------------------------------------------------------------------
+# Continuous Background Collector (Runs Automatically Once App Is Started)
+# ---------------------------------------------------------------------------
+def collect_all_indices_once():
+    """Fetch multi-expiry OI for all tracked indices and store to SQLite + Supabase."""
+    now_ist = datetime.now(IST)
+    date_str = now_ist.strftime("%Y-%m-%d")
+    time_str = now_ist.strftime("%H:%M:00")
+
+    saved_count = 0
+    for sym in TRACKED_INDICES:
+        spot_price = get_live_stock_quote(sym).get("ltp", 0.0)
+        expiries_data = fetch_multi_expiry_oi(sym)
+        for exp_type, metrics in expiries_data.items():
+            rec = {
+                "date": date_str,
+                "time": time_str,
+                "symbol": sym,
+                "expiry_type": exp_type,
+                "expiry_date": metrics["expiry_date"],
+                "spot_price": spot_price,
+                "total_ce_oi": metrics["total_ce_oi"],
+                "total_pe_oi": metrics["total_pe_oi"],
+                "pcr": metrics["pcr"],
+            }
+            ok, _ = insert_to_sqlite(sym, rec)
+            if ok:
+                saved_count += 1
+            insert_to_supabase(sym, rec)
+
+    # Also refresh Nifty 9:15-9:45 AM range once we are past 09:45
+    if now_ist.time() >= dtime(9, 45):
+        get_nifty_915_945_range_status()
+    return saved_count
+
+
+def _background_collector_loop():
+    while True:
+        with COLLECTOR_STATE_LOCK:
+            interval_sec = int(COLLECTOR_STATE.get("fetch_interval_sec", 900))
+            force_market = bool(COLLECTOR_STATE.get("force_market_hours", False))
+            force_gsheet = bool(COLLECTOR_STATE.get("force_gsheet_sync", False))
+            gs_sym = COLLECTOR_STATE.get("gsheet_symbol", "NIFTY")
+            gs_tf = COLLECTOR_STATE.get("gsheet_timeframe", "15 min")
+            last_mcx_hour = COLLECTOR_STATE.get("last_mcx_hour")
+
+        now_ist = datetime.now(IST)
+        market_open, market_msg = is_market_open(now_ist)
+
+        if market_open or force_market:
+            try:
+                saved = collect_all_indices_once()
+                status_msg = f"Saved {saved} multi-expiry snapshots at {now_ist.strftime('%H:%M:%S')} IST"
+            except Exception as e:
+                status_msg = f"Fetch error: {e}"
+
+            with COLLECTOR_STATE_LOCK:
+                COLLECTOR_STATE["last_fetch_at"] = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
+                COLLECTOR_STATE["last_fetch_status"] = status_msg
+                COLLECTOR_STATE["cycles"] += 1
+        else:
+            with COLLECTOR_STATE_LOCK:
+                COLLECTOR_STATE["last_fetch_status"] = f"Standby ({market_msg})"
+
+        # Hourly MCX Commodities Option Chain capture
+        current_hour_key = now_ist.strftime("%Y-%m-%d %H")
+        mcx_open, mcx_msg = is_mcx_market_open(now_ist)
+        if (mcx_open or force_market) and last_mcx_hour != current_hour_key:
+            try:
+                _, mcx_status = collect_mcx_commodities_once()
+            except Exception as e:
+                mcx_status = f"MCX fetch error: {e}"
+            with COLLECTOR_STATE_LOCK:
+                COLLECTOR_STATE["last_mcx_hour"] = current_hour_key
+                COLLECTOR_STATE["last_mcx_fetch_at"] = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
+                COLLECTOR_STATE["last_mcx_status"] = mcx_status
+        elif not (mcx_open or force_market):
+            with COLLECTOR_STATE_LOCK:
+                COLLECTOR_STATE["last_mcx_status"] = f"Standby ({mcx_msg})"
+
+        in_gs_window, gs_msg = is_gsheet_sync_window(now_ist)
+        if in_gs_window or force_gsheet:
+            ok, res_msg = sync_tables_to_gsheets(
+                symbol=gs_sym,
+                date_str=now_ist.strftime("%Y-%m-%d"),
+                timeframe=gs_tf,
+            )
+            with COLLECTOR_STATE_LOCK:
+                COLLECTOR_STATE["last_gsheet_sync_at"] = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
+                COLLECTOR_STATE["last_gsheet_status"] = res_msg if ok else f"Skipped/Error: {res_msg}"
+        else:
+            with COLLECTOR_STATE_LOCK:
+                COLLECTOR_STATE["last_gsheet_status"] = f"Scheduled Mon-Fri 09:30-15:00 IST ({gs_msg})"
+
+        time.sleep(max(30, interval_sec))
+
+
+@st.cache_resource
+def start_background_collector():
+    """Start a single process-wide daemon thread that keeps running even if browser tabs close."""
+    with COLLECTOR_STATE_LOCK:
+        if not COLLECTOR_STATE["started"]:
+            COLLECTOR_STATE["started"] = True
+            t = threading.Thread(target=_background_collector_loop, name="NSE_OI_Background_Collector", daemon=True)
+            t.start()
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Sector weights, intraday candles, NIFTY heatmap, India VIX and RSI divergence
+# ---------------------------------------------------------------------------
+# NIFTY 50 sector weights (%) from the NSE Indices factsheet of 30-Nov-2026.
+# Update monthly. Nifty Bank = the 5 NIFTY 50 banks; Energy = Oil & Gas + Power.
+SECTOR_WEIGHTS = {
+    "Nifty Bank": 31.49, "FinNifty": 39.18, "Nifty IT": 7.91,
+    "Nifty Consumer Durables": 2.56, "Nifty Energy": 11.52,
+    "Nifty Oil & Gas": 9.15, "Nifty Auto": 6.41,
+}
+# MIDCPNIFTY is deliberately absent: it has no NIFTY 50 sector equivalent.
+INDEX_WEIGHTS = {
+    "NIFTY 50": 100.0,
+    "BANKNIFTY": SECTOR_WEIGHTS["Nifty Bank"],
+    "FINNIFTY": SECTOR_WEIGHTS["FinNifty"],
+}
+
+
+def with_weight(name, weights):
+    weight = weights.get(name)
+    return f"{name} ({weight:.2f}%)" if weight is not None else f"{name} (N/A)"
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_candles(ticker, interval, period):
+    """OHLCV candles from Yahoo Finance, indexed by IST candle start time."""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(ticker)}"
+    try:
+        res = requests.get(url, params={"interval": interval, "range": period},
+                           headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        res.raise_for_status()
+        result = res.json()["chart"]["result"][0]
+        quote = result["indicators"]["quote"][0]
+        df = pd.DataFrame(
+            {k: quote[k] for k in ("open", "high", "low", "close", "volume")},
+            index=pd.to_datetime(result["timestamp"], unit="s", utc=True).tz_convert(IST),
+        )
+        df["volume"] = df["volume"].fillna(0)
+        return df.dropna()
+    except Exception:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+
+
+def _to_15m(df):
+    """Fold any live tick row into its 15-minute candle."""
+    if df.empty:
+        return df
+    return df.resample("15min").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+    ).dropna()
+
+
+def heavyweight_metrics(df, now_ist):
+    """Opening 30-min candles, last completed 15-min candle, 9 EMA and VWAP."""
+    out = {"first30": None, "second30": None, "last15": None, "last15_at": "",
+           "ema9": None, "vwap": None, "close": None, "forming": set()}
+    df = _to_15m(df)
+    if df.empty:
+        return out
+    session = df.index[-1].date()
+    day = df[df.index.date == session]
+
+    for key, start, end in (("first30", dtime(9, 15), dtime(9, 45)),
+                            ("second30", dtime(9, 45), dtime(10, 15))):
+        part = day[(day.index.time >= start) & (day.index.time < end)]
+        if not part.empty:
+            out[key] = (part["close"].iloc[-1] / part["open"].iloc[0] - 1) * 100
+            if session == now_ist.date() and now_ist.time() < end:
+                out["forming"].add(key)
+
+    done = df[df.index + pd.Timedelta(minutes=15) <= now_ist]
+    if not done.empty:
+        bar = done.iloc[-1]
+        out["last15"] = (bar["close"] / bar["open"] - 1) * 100
+        out["last15_at"] = done.index[-1].strftime("%H:%M")
+
+    out["close"] = float(df["close"].iloc[-1])
+    out["ema9"] = float(df["close"].ewm(span=9, adjust=False).mean().iloc[-1])
+    volume = day["volume"].sum()
+    if volume > 0:
+        typical = (day["high"] + day["low"] + day["close"]) / 3
+        out["vwap"] = float((typical * day["volume"]).sum() / volume)
+    return out
+
+
+def _arrow_pct(value, forming=False):
+    if value is None:
+        return "--"
+    arrow = "▲" if value > 0 else ("▼" if value < 0 else "●")
+    return f"{arrow} {value:+.2f}%" + ("*" if forming else "")
+
+
+def _arrow_level(price, level):
+    if level is None or not price:
+        return "--"
+    return f"{'▲' if price >= level else '▼'} {level:,.2f}"
+
+
+def heatmap_html(items, now_ist):
+    boxes = []
+    for item in items:
+        m = heavyweight_metrics(fetch_candles(f"{item['code']}.NS", "15m", "5d"), now_ist)
+        ltp = item["ltp"] or m["close"] or 0.0
+        chg = item["chg_pct"]
+        # Box shade follows the day's % change (full intensity at 2%).
+        alpha = 0.35 + 0.6 * min(abs(chg) / 2.0, 1.0)
+        bg = f"rgba(21,128,61,{alpha:.2f})" if chg > 0 else (
+            f"rgba(185,28,28,{alpha:.2f})" if chg < 0 else "rgba(75,85,99,0.8)")
+        weight = f"{item['weight']:.2f}%" if item["weight"] is not None else "--"
+        rows = [
+            ("First 30m", _arrow_pct(m["first30"], "first30" in m["forming"])),
+            ("Second 30m", _arrow_pct(m["second30"], "second30" in m["forming"])),
+            (f"Last 15m ({m['last15_at'] or '--'})", _arrow_pct(m["last15"])),
+            ("9 EMA (15m)", _arrow_level(ltp, m["ema9"])),
+            ("VWAP (15m)", _arrow_level(ltp, m["vwap"])),
+        ]
+        body = "".join(
+            '<div style="display:flex;justify-content:space-between;gap:6px;background:#FFFFFF;'
+            'color:#111827;padding:2px 6px;font-size:12px;">'
+            f'<span>{label}</span><b style="color:'
+            f'{"#15803D" if value.startswith("▲") else "#B91C1C" if value.startswith("▼") else "#374151"};">'
+            f'{value}</b></div>'
+            for label, value in rows
+        )
+        price = f"₹{ltp:,.2f}" if ltp else "₹ --"
+        boxes.append(
+            f'<div style="background:{bg};border-radius:8px;padding:8px;color:#FFFFFF;">'
+            f'<div style="font-size:12px;">Nifty 50 weight: <b>{weight}</b></div>'
+            f'<div style="font-size:15px;font-weight:800;">{item["name"]}</div>'
+            f'<div style="font-size:18px;font-weight:800;margin-bottom:4px;">{price} '
+            f'<span style="font-size:12px;">({chg:+.2f}%)</span></div>{body}</div>'
+        )
+    return ('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));'
+            f'gap:8px;margin-bottom:6px;">{"".join(boxes)}</div>')
+
+
+# India VIX monitor
+VIX_THRESHOLD_PCT = 1.5
+VIX_STATE = {"ltp": None, "live_pct": None, "alerts": [], "checked_at": None}
+VIX_LOCK = threading.Lock()
+
+
+def evaluate_vix(df, now_ist):
+    """
+    Change between consecutive 15-min closes. Returns the latest value, the running
+    candle's move, and every move above the threshold in the latest session.
+    """
+    df = _to_15m(df)
+    if len(df) < 2:
+        return None
+    pct = df["close"].pct_change() * 100
+    session = df.index[-1].date()
+    alerts = [
+        (ts.strftime("%H:%M"), float(p), float(df["close"][ts]),
+         ts + pd.Timedelta(minutes=15) > now_ist)
+        for ts, p in pct.items()
+        if ts.date() == session and abs(p) > VIX_THRESHOLD_PCT
+    ]
+    return {"ltp": float(df["close"].iloc[-1]), "live_pct": float(pct.iloc[-1]), "alerts": alerts}
+
+
+def _vix_monitor_loop():
+    while True:
+        try:
+            now_ist = datetime.now(IST)
+            result = evaluate_vix(fetch_candles.__wrapped__("^INDIAVIX", "15m", "5d"), now_ist)
+            if result:
+                with VIX_LOCK:
+                    VIX_STATE.update(result, checked_at=now_ist.strftime("%H:%M:%S"))
+        except Exception:
+            pass
+        time.sleep(60)
+
+
+@st.cache_resource
+def start_vix_monitor():
+    threading.Thread(target=_vix_monitor_loop, name="India_VIX_Monitor", daemon=True).start()
+    return True
+
+
+def render_vix_line():
+    with VIX_LOCK:
+        state = dict(VIX_STATE)
+    if state["ltp"] is None:
+        st.caption("India VIX: waiting for first reading...")
+        return
+    alerts = state["alerts"]
+    if alerts:
+        at, pct, level, running = alerts[-1]
+        colour, back = ("#B91C1C", "#FEE2E2") if pct > 0 else ("#15803D", "#DCFCE7")
+        text = (f"⚠️ INDIA VIX {'▲' if pct > 0 else '▼'} {pct:+.2f}% in the {at} 15-min candle"
+                f"{' (still forming)' if running else ''} at {level:,.2f} | "
+                f"Latest {state['ltp']:,.2f} | {len(alerts)} alert(s) this session")
+    else:
+        colour, back = "#374151", "#F3F4F6"
+        text = (f"India VIX {state['ltp']:,.2f} | current 15-min change {state['live_pct']:+.2f}% "
+                f"| no move above {VIX_THRESHOLD_PCT}% this session")
+    st.markdown(
+        f'<div style="background:{back};border-left:5px solid {colour};color:{colour};border-radius:6px;'
+        f'padding:8px 14px;margin-bottom:8px;font-weight:800;">{text} '
+        f'<span style="font-weight:500;">(checked {state["checked_at"]})</span></div>',
+        unsafe_allow_html=True,
+    )
+
+
+# Classic (regular) RSI divergence on 4-hour candles
+DIV_COMMODITIES = [  # (name, Yahoo proxy: international futures in USD)
+    ("GOLDM", "GC=F"), ("SILVERM", "SI=F"), ("CRUDE OIL", "CL=F"), ("NATURAL GAS", "NG=F"),
+]
+# Used only if the live F&O list cannot be downloaded (partial list).
+FNO_FALLBACK = sorted(set(ADV_DEC_INDEX_MAP["NIFTY 50"]["constituents"]) - {"TATAMOTORS"})
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_fno_symbols():
+    """NSE stock futures underlyings from Dhan's public scrip master."""
+    try:
+        res = requests.get("https://images.dhan.co/api-data/api-scrip-master.csv", timeout=30)
+        res.raise_for_status()
+        symbols = {
+            str(row.get("SEM_TRADING_SYMBOL", "")).rsplit("-", 2)[0].upper()
+            for row in csv.DictReader(io.StringIO(res.text))
+            if row.get("SEM_EXM_EXCH_ID") == "NSE" and row.get("SEM_INSTRUMENT_NAME") == "FUTSTK"
+        }
+        symbols = sorted(s for s in symbols if s and "NSETEST" not in s)
+        if symbols:
+            return symbols, True
+    except Exception:
+        pass
+    return FNO_FALLBACK, False
+
+
+def to_4h(df, open_time, close_time, now_ist):
+    """Completed 4-hour candles anchored at the session open (NSE: 09:15 and 13:15)."""
+    if df.empty:
+        return df
+    df = df[(df.index.time >= open_time) & (df.index.time < close_time)]
+    if df.empty:
+        return df
+    opens = df.index.normalize() + pd.Timedelta(hours=open_time.hour, minutes=open_time.minute)
+    starts = opens + ((df.index - opens) // pd.Timedelta(hours=4)) * pd.Timedelta(hours=4)
+    bars = df.groupby(starts).agg({"high": "max", "low": "min", "close": "last"})
+    closes = bars.index.normalize() + pd.Timedelta(hours=close_time.hour, minutes=close_time.minute)
+    ends = np.minimum(bars.index + pd.Timedelta(hours=4), closes)
+    return bars[ends <= now_ist]
+
+
+def wilder_rsi(close, length=14):
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / length, adjust=False, min_periods=length).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / length, adjust=False, min_periods=length).mean()
+    return 100 - 100 / (1 + gain / loss)
+
+
+def detect_rsi_divergence(bars, pivot=3, recent=8, max_gap=60):
+    """
+    Compare the last two confirmed swing points (pivot candles on each side).
+    Bullish: price lower low, RSI higher low. Bearish: price higher high, RSI lower high.
+    The newer swing must lie within the last `recent` candles.
+    """
+    if len(bars) < 30:
+        return None
+    rsi = wilder_rsi(bars["close"]).to_numpy()
+    found = []
+    for label, column, sign in (("Bullish Div", "low", -1), ("Bearish Div", "high", 1)):
+        price = bars[column].to_numpy() * sign  # both cases become "find peaks"
+        peaks = [
+            i for i in range(pivot, len(price) - pivot)
+            if price[i] > price[i - pivot:i].max() and price[i] >= price[i + 1:i + pivot + 1].max()
+        ]
+        if len(peaks) < 2:
+            continue
+        a, b = peaks[-2], peaks[-1]
+        if len(price) - 1 - b > recent or b - a > max_gap:
+            continue
+        # Price made a further extreme while RSI did not.
+        if price[b] > price[a] and rsi[b] * sign < rsi[a] * sign:
+            found.append((b, label))
+    return max(found)[1] if found else None
+
+
+@st.cache_data(ttl=900, show_spinner="Scanning F&O stocks and commodities for 4H RSI divergence...")
+def scan_rsi_divergence():
+    now_ist = datetime.now(IST)
+    symbols, live_list = fetch_fno_symbols()
+    jobs = [(name, ticker, dtime(9, 0), dtime(23, 30)) for name, ticker in DIV_COMMODITIES]
+    jobs += [(s, f"{s}.NS", dtime(9, 15), dtime(15, 30)) for s in symbols]
+
+    def _scan(job):
+        name, ticker, open_time, close_time = job
+        try:
+            df = fetch_candles.__wrapped__(ticker, "60m", "6mo")
+            if df.empty:
+                return name, False, None
+            return name, True, detect_rsi_divergence(to_4h(df, open_time, close_time, now_ist))
+        except Exception:
+            return name, False, None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_scan, jobs))
+    rows = [{"Stock": name, "Divergence": div} for name, _, div in results if div]
+    return {
+        "rows": rows, "scanned": sum(ok for _, ok, _ in results), "total": len(jobs),
+        "live_list": live_list, "at": now_ist.strftime("%H:%M"),
+    }
+
+
+def render_divergence_table():
+    st.markdown("### 🔀 Classic RSI Divergence — F&O Stocks & Commodities (4 Hour)")
+    scan = scan_rsi_divergence()
+    if scan["rows"]:
+        df_div = pd.DataFrame(scan["rows"])
+        styler = _apply_styler_map(
+            df_div.style,
+            lambda v: "color:#15803D;background-color:#DCFCE7;font-weight:800;" if str(v).startswith("Bull")
+            else "color:#B91C1C;background-color:#FEE2E2;font-weight:800;",
+            subset=["Divergence"],
+        )
+        st.dataframe(styler, width="stretch", hide_index=True)
+    elif scan["scanned"]:
+        st.info("No regular RSI divergence on completed 4-hour candles right now.")
+    else:
+        st.warning("Could not fetch candle data for the divergence scan.")
+    note = "" if scan["live_list"] else " Live F&O list unavailable, so only NIFTY 50 stocks were scanned."
+    st.caption(
+        f"Scanned {scan['scanned']}/{scan['total']} symbols at {scan['at']} IST. "
+        "Commodities use COMEX/NYMEX futures as a proxy for MCX." + note
+    )
+
+
+# ---------------------------------------------------------------------------
+# Streamlit UI
+# ---------------------------------------------------------------------------
+def _load_records_for_view(symbol, date_str, exp_type, db_source):
+    return fetch_historical_data(symbol, date_str, expiry_type=exp_type, db_source=db_source)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_mcx_yf_ref_prices():
+    """Fetch reference futures prices concurrently for Gold, Silver, Crude Oil, Natural Gas."""
+    tickers = sorted({c["yf_ticker"] for c in MCX_COMMODITIES})
+    out = {}
+    with ThreadPoolExecutor(max_workers=len(tickers)) as pool:
+        futs = {pool.submit(_fetch_yf_quote, t): t for t in tickers}
+        for fut in as_completed(futs):
+            t = futs[fut]
+            out[t] = fut.result().get("ltp", 0.0)
+    return out
+
+
+def run_streamlit_ui():
+    st.set_page_config(
+        page_title="Trending OI & MCX Option Chain Analytics",
+        page_icon=":material/analytics:",
+        layout="wide",
+    )
+
+    st.markdown(
+        """
+        <style>
+            @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap');
+            html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
+            .stApp { background-color: #FAFAFA; color: #1F2937; }
+            .stRadio label { font-weight: 600; color: #7F1D1D; }
+            div[data-baseweb="select"] > div {
+                border-radius: 6px;
+                border: 1.5px solid #FCA5A5 !important;
+                background-color: #FFFFFF;
+            }
+            .status-banner {
+                background: #FFFFFF;
+                border: 1px solid #E5E7EB;
+                border-left: 5px solid #2563EB;
+                border-radius: 8px;
+                padding: 10px 16px;
+                margin-bottom: 8px;
+                font-size: 0.93rem;
+                font-weight: 600;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                flex-wrap: wrap;
+                gap: 10px;
+            }
+            .ad-row {
+                background: #FFFFFF;
+                border: 1px solid #E5E7EB;
+                border-left: 4px solid #1D4ED8;
+                border-radius: 6px;
+                padding: 7px 14px;
+                margin-bottom: 6px;
+                font-size: 0.9rem;
+                font-weight: 600;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                flex-wrap: wrap;
+                gap: 8px;
+            }
+            .ad-metrics {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                flex-wrap: wrap;
+            }
+            .pill-green { background: #DCFCE7; color: #15803D; padding: 3px 10px; border-radius: 6px; font-weight: 700; }
+            .pill-red   { background: #FEE2E2; color: #B91C1C; padding: 3px 10px; border-radius: 6px; font-weight: 700; }
+            .pill-amber { background: #FEF3C7; color: #92400E; padding: 3px 10px; border-radius: 6px; font-weight: 700; }
+            .pill-gray  { background: #F3F4F6; color: #374151; padding: 3px 10px; border-radius: 6px; font-weight: 700; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Ensure background collector thread is running continuously in this server process
+    start_background_collector()
+    start_vix_monitor()
+
+    # Sidebar
+    with st.sidebar:
+        st.header("App & automation settings", icon=":material/settings:")
+        bypass_market_hours = st.checkbox(
+            "Bypass market hours (09:00–15:30 IST)",
+            value=False,
+            key="bypass_market_hours",
+            help="Allow background collector to fetch even outside Mon-Fri 9:00 AM - 3:30 PM IST.",
+        )
+
+        auto_fetch_interval = st.selectbox(
+            "Background fetch interval",
+            options=["1 min", "3 min", "5 min", "10 min", "15 min"],
+            index=4,
+            key="bg_fetch_interval",
+        )
+        bg_sec_map = {"1 min": 60, "3 min": 180, "5 min": 300, "10 min": 600, "15 min": 900}
+
+        st.markdown("---")
+        st.header("Google Sheets auto-sync", icon=":material/table_chart:")
+        st.caption("Automatically syncs Current Week, Next Week, and Current Month OI tables Mon–Fri 09:30 AM – 03:00 PM IST.")
+        gs_cfg = get_google_sheets_secrets()
+        if gs_cfg:
+            st.success(f"Connected: `{gs_cfg['spreadsheet_id'][:14]}...`")
+        else:
+            st.info("Configure `[google_sheets]` in `.streamlit/secrets.toml` to enable auto-sync.")
+
+        with st.expander("Configure Google Sheet in UI"):
+            in_sheet_id = st.text_input("Spreadsheet ID", value=gs_cfg["spreadsheet_id"] if gs_cfg else "")
+            in_creds_file = st.text_input(
+                "Service Account JSON path",
+                value=gs_cfg["credentials_file"] if gs_cfg else "service_account.json",
+            )
+            in_sync_sym = st.selectbox(
+                "Index to sync",
+                options=TRACKED_INDICES,
+                index=TRACKED_INDICES.index(gs_cfg["sync_symbol"]) if gs_cfg and gs_cfg["sync_symbol"] in TRACKED_INDICES else 0,
+            )
+            tf_sync_opts = ["3 min", "5 min", "10 min", "15 min", "30 min", "60 min"]
+            default_sync_idx = (
+                tf_sync_opts.index(gs_cfg["sync_timeframe"])
+                if gs_cfg and gs_cfg.get("sync_timeframe") in tf_sync_opts
+                else 3
+            )
+            in_sync_tf = st.selectbox("Sheet interval", options=tf_sync_opts, index=default_sync_idx)
+            if st.button("Save Google Sheet config", icon=":material/save:", width="stretch"):
+                ok, _, save_msg = _save_config_section(
+                    "google_sheets",
+                    {
+                        "spreadsheet_id": in_sheet_id.strip(),
+                        "credentials_file": in_creds_file.strip(),
+                        "sync_symbol": in_sync_sym,
+                        "sync_timeframe": in_sync_tf,
+                    },
+                )
+                st.session_state["_gsheet_save_feedback"] = (ok, save_msg)
+                st.rerun()
+            gs_fb = st.session_state.pop("_gsheet_save_feedback", None)
+            if gs_fb:
+                if gs_fb[0]:
+                    st.success(gs_fb[1])
+                else:
+                    st.error(gs_fb[1])
+
+        force_gsheet_sync = st.checkbox(
+            "Force sync outside 09:30–15:00",
+            value=False,
+            key="force_gsheet_sync",
+        )
+        if st.button("Sync Google Sheet now", icon=":material/sync:", width="stretch"):
+            ok, msg = sync_tables_to_gsheets(
+                symbol=st.session_state.get("selected_symbol", "NIFTY"),
+                timeframe=st.session_state.get("selected_timeframe", "15 min"),
+            )
+            if ok:
+                st.success(msg)
+            else:
+                st.warning(msg)
+
+        st.markdown("---")
+        st.header("MCX Dhan API (Commodities)", icon=":material/currency_exchange:")
+        dh_cfg = get_dhan_secrets()
+        if dh_cfg:
+            st.success(f"Dhan MCX connected: `{dh_cfg['client_id']}`")
+        else:
+            st.info("Add Dhan client ID & access token for live MCX Option Chain OI.")
+
+        with st.expander("Configure Dhan MCX API"):
+            in_dhan_cid = st.text_input("Dhan Client ID", value=dh_cfg["client_id"] if dh_cfg else "", key="dhan_cid_in")
+            in_dhan_tok = st.text_input(
+                "Dhan Access Token",
+                value=dh_cfg["access_token"] if dh_cfg else "",
+                type="password",
+                key="dhan_tok_in",
+            )
+            if st.button("Save Dhan MCX config", icon=":material/save:", width="stretch"):
+                if in_dhan_cid.strip() and in_dhan_tok.strip():
+                    ok, target, save_msg = _save_config_section(
+                        "dhan",
+                        {"client_id": in_dhan_cid.strip(), "access_token": in_dhan_tok.strip()},
+                    )
+                    if ok and target == "secrets.toml":
+                        save_msg = "Saved Dhan credentials to `.streamlit/secrets.toml`!"
+                    st.session_state["_dhan_save_feedback"] = (ok, save_msg)
+                    st.rerun()
+                else:
+                    st.warning("Enter both Client ID and Access Token.")
+            dhan_fb = st.session_state.pop("_dhan_save_feedback", None)
+            if dhan_fb:
+                if dhan_fb[0]:
+                    st.success(dhan_fb[1])
+                else:
+                    st.error(dhan_fb[1])
+
+        st.markdown("---")
+        st.header("Database storage", icon=":material/database:")
+        st.success("SQLite local DB: Active (`nse_data.db`)")
+        if get_supabase_secrets():
+            st.success("Supabase Cloud: Active")
+        else:
+            st.info("Supabase Cloud: Not configured")
+
+        db_source = st.radio(
+            "Historical query source",
+            options=["Auto (Supabase -> SQLite)", "Supabase Cloud Only", "Local SQLite Only"],
+            index=0,
+        )
+
+        with COLLECTOR_STATE_LOCK:
+            COLLECTOR_STATE["fetch_interval_sec"] = bg_sec_map.get(auto_fetch_interval, 900)
+            COLLECTOR_STATE["force_market_hours"] = bypass_market_hours
+            COLLECTOR_STATE["force_gsheet_sync"] = force_gsheet_sync
+            if gs_cfg:
+                COLLECTOR_STATE["gsheet_symbol"] = gs_cfg["sync_symbol"]
+                COLLECTOR_STATE["gsheet_timeframe"] = gs_cfg["sync_timeframe"]
+            c_state = dict(COLLECTOR_STATE)
+
+        st.markdown("---")
+        st.subheader("Background worker status")
+        st.caption(f"**State:** Running (Cycles: {c_state['cycles']})")
+        st.caption(f"**NSE last fetch:** {c_state['last_fetch_at'] or 'Pending'}")
+        st.caption(f"**NSE info:** {c_state['last_fetch_status']}")
+        st.caption(f"**MCX last fetch:** {c_state['last_mcx_fetch_at'] or 'Pending'}")
+        st.caption(f"**MCX info:** {c_state['last_mcx_status']}")
+        st.caption(f"**Last GSheet sync:** {c_state['last_gsheet_sync_at'] or 'Pending'}")
+        st.caption(f"**GSheet info:** {c_state['last_gsheet_status']}")
+
+    # Top Title & Page Tabs
+    st.title("NSE & MCX Options Trending OI Analytics", icon=":material/analytics:", anchor=False)
+    tab_nse, tab_mcx = st.tabs(
+        ["📈 NSE Index Trending OI", "🪙 MCX Commodities Option Chain (Hourly)"],
+        on_change="rerun",
+        key="main_tabs",
+    )
+
+    if tab_nse.open:
+        with tab_nse:
+            c_sym, c_tf, c_mode = st.columns([1, 1, 1], vertical_alignment="bottom")
+            with c_sym:
+                symbol = st.selectbox("Select NSE index", options=TRACKED_INDICES, index=0, key="selected_symbol")
+            with c_tf:
+                timeframe = st.selectbox(
+                    "Select timeframe",
+                    options=["3 min", "5 min", "10 min", "15 min", "30 min", "60 min", "Manual"],
+                    index=3,
+                    key="selected_timeframe",
+                )
+            with c_mode:
+                data_mode = st.segmented_control(
+                    "Data source",
+                    options=["Live Data", "Historical Data"],
+                    default="Live Data",
+                    required=True,
+                    key="nse_data_mode",
+                )
+
+            selected_date = None
+            if data_mode == "Historical Data":
+                selected_date = st.date_input("Select historical date", value=datetime.now(IST).date(), key="nse_hist_date")
+
+            def _render_live_panels():
+                render_vix_line()
+
+                # Requirement 2: One-line Advance / Decline Ratio for each of the 4 indices
+                st.markdown("#### 📈 Index Advance / Decline Ratio")
+                ad_list = fetch_all_advance_declines()
+                for ad_data in ad_list:
+                    idx_name = ad_data["index"]
+                    adv, dec, unch, ratio = ad_data["advances"], ad_data["declines"], ad_data["unchanged"], ad_data["ratio"]
+                    if ratio > 1.0:
+                        ratio_pill = "pill-green"
+                        bias_lbl = "▲ Bullish"
+                    elif ratio < 1.0:
+                        ratio_pill = "pill-red"
+                        bias_lbl = "▼ Bearish"
+                    else:
+                        ratio_pill = "pill-gray"
+                        bias_lbl = "● Neutral"
+
+                    st.markdown(
+                        f"""
+                        <div class="ad-row">
+                            <span><strong>{with_weight(idx_name, INDEX_WEIGHTS)}</strong></span>
+                            <div class="ad-metrics">
+                                <span class="pill-green">▲ Advances: {adv}</span>
+                                <span class="pill-red">▼ Declines: {dec}</span>
+                                <span class="pill-gray">Unchanged: {unch}</span>
+                                <span class="{ratio_pill}">A/D Ratio: {ratio:.2f} ({bias_lbl})</span>
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+                # Nifty 50 Spot vs 9:15 AM - 9:45 AM Range Line
+                rng = get_nifty_915_945_range_status()
+                if rng["status"] == "ABOVE":
+                    badge_cls = "pill-green"
+                    badge_txt = f"▲ ABOVE 9:15–9:45 Range (+{rng['spot'] - rng['range_high']:.2f} pts)"
+                elif rng["status"] == "BELOW":
+                    badge_cls = "pill-red"
+                    badge_txt = f"▼ BELOW 9:15–9:45 Range (-{rng['range_low'] - rng['spot']:.2f} pts)"
+                elif rng["status"] == "IN-BETWEEN":
+                    badge_cls = "pill-amber"
+                    badge_txt = "● IN-BETWEEN 9:15–9:45 Range"
+                elif rng["status"] == "FORMING":
+                    badge_cls = "pill-amber"
+                    badge_txt = "⏳ Forming 9:15–9:45 Range"
+                else:
+                    badge_cls = "pill-gray"
+                    badge_txt = rng["detail"]
+
+                if rng["range_high"] is not None and rng["range_low"] is not None:
+                    range_html = (
+                        f"<span>Range (09:15–09:45 IST): <strong>{rng['range_low']:,.2f} – {rng['range_high']:,.2f}</strong></span>"
+                        f"<span>Spot: <strong>{rng['spot']:,.2f}</strong></span>"
+                    )
+                else:
+                    range_html = f"<span>Spot: <strong>{rng['spot']:,.2f}</strong></span>"
+
+                st.markdown(
+                    f"""
+                    <div class="status-banner" style="border-left-color: #7F1D1D;">
+                        <span>🎯 <strong>Nifty 50 Opening Range (9:15 AM – 9:45 AM):</strong></span>
+                        {range_html}
+                        <span class="{badge_cls}">{badge_txt}</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                # Top 7 Heavyweight Stocks
+                st.markdown(f"#### 🏢 The Top {8 if symbol == 'NIFTY' else 7} Heavyweight Stocks ({symbol})")
+                top7 = fetch_top7_heavyweights(symbol)
+                if top7 and symbol == "NIFTY":
+                    st.markdown(heatmap_html(top7, datetime.now(IST)), unsafe_allow_html=True)
+                    st.caption(
+                        f"Nifty 50 weights: {top7[0]['weight_note']}. 30m and 15m figures are candle open-to-close. "
+                        "▲/▼ on 9 EMA and VWAP means price is above/below. * = candle still forming."
+                    )
+                elif top7:
+                    cols7 = st.columns(len(top7))
+                    for idx, item in enumerate(top7):
+                        with cols7[idx]:
+                            label = item["name"]
+                            if item["weight"] is not None:
+                                label += f" ({item['weight']:.2f}%)"
+                            if item["ltp"] > 0:
+                                st.metric(
+                                    label=label,
+                                    value=f"₹{item['ltp']:,.2f}",
+                                    delta=f"{item['chg']:+.2f} ({item['chg_pct']:+.2f}%)",
+                                )
+                            else:
+                                st.metric(label=label, value="₹ --.--", delta="0.00%")
+                            st.markdown(indicator_dots_html(item["ltp"], item["levels"]), unsafe_allow_html=True)
+                    st.caption("Dots use 5-minute candles: green = above, red = below.")
+
+                # Three Trending OI Tables (Current Week, Next Week, Current Month)
+                target_date = (
+                    selected_date.strftime("%Y-%m-%d")
+                    if (data_mode == "Historical Data" and selected_date)
+                    else datetime.now(IST).strftime("%Y-%m-%d")
+                )
+
+                if data_mode == "Live Data":
+                    existing_cw = fetch_from_sqlite_historical(symbol, target_date, expiry_type="current_week")
+                    existing_nw = fetch_from_sqlite_historical(symbol, target_date, expiry_type="next_week")
+                    existing_cm = fetch_from_sqlite_historical(symbol, target_date, expiry_type="current_month")
+                    checked_keys = st.session_state.setdefault("_initial_oi_checked", set())
+                    check_key = f"{symbol}:{target_date}"
+                    needs_initial = (not existing_cw) or (
+                        check_key not in checked_keys and (not existing_nw or not existing_cm)
+                    )
+                    if needs_initial and (is_market_open()[0] or bypass_market_hours):
+                        checked_keys.add(check_key)
+                        with st.spinner(f"Fetching initial multi-expiry OI snapshot for {symbol}..."):
+                            spot_val = get_live_stock_quote(symbol).get("ltp", 0.0)
+                            exp_data = fetch_multi_expiry_oi(symbol)
+                            now_str = datetime.now(IST).strftime("%H:%M:00")
+                            for exp_type, m in exp_data.items():
+                                rec = {
+                                    "date": target_date,
+                                    "time": now_str,
+                                    "symbol": symbol,
+                                    "expiry_type": exp_type,
+                                    "expiry_date": m["expiry_date"],
+                                    "spot_price": spot_val,
+                                    "total_ce_oi": m["total_ce_oi"],
+                                    "total_pe_oi": m["total_pe_oi"],
+                                    "pcr": m["pcr"],
+                                }
+                                insert_to_sqlite(symbol, rec)
+                                insert_to_supabase(symbol, rec)
+
+                oi_col_cfg = get_trending_oi_column_config()
+                for exp_type, _, heading in EXPIRY_TYPES:
+                    recs = _load_records_for_view(symbol, target_date, exp_type, db_source)
+                    df_oi = build_trending_oi_df(recs, timeframe)
+                    st.markdown(f"### {heading}")
+                    if df_oi.empty:
+                        st.info(f"No records available yet for {exp_type.replace('_', ' ')} ({symbol} on {target_date}).")
+                    else:
+                        st.dataframe(
+                            style_trending_oi_table(df_oi),
+                            column_config=oi_col_cfg,
+                            width="stretch",
+                            hide_index=True,
+                            row_height=38,
+                            alt=f"{heading} for {symbol} on {target_date}",
+                        )
+
+                # Sectoral Position Table (%)
+                st.markdown("### 🏭 Sectoral Current Position (%)")
+                sector_df = fetch_sectoral_positions()
+                sector_df["Sector"] = sector_df["Sector"].map(lambda n: with_weight(n, SECTOR_WEIGHTS))
+                st.dataframe(
+                    style_sector_table(sector_df),
+                    column_config=get_sector_column_config(),
+                    width="stretch",
+                    hide_index=True,
+                    row_height=38,
+                    alt="Current intraday percentage change and directional status across major NSE sectoral indices",
+                )
+                st.caption("Bracketed figures: NIFTY 50 sector weight, factsheet of 30-Nov-2026.")
+
+                render_divergence_table()
+
+                with COLLECTOR_STATE_LOCK:
+                    snap_state = dict(COLLECTOR_STATE)
+                st.caption(
+                    f"Last auto-fetch: {snap_state['last_fetch_at'] or 'Running initial cycle...'} | "
+                    f"Google Sheet sync: {snap_state['last_gsheet_status']}"
+                )
+
+            tf_sec_map = {"3 min": 180, "5 min": 300, "10 min": 600, "15 min": 900, "30 min": 1800, "60 min": 3600}
+            ui_refresh_sec = 60 if data_mode == "Live Data" else None
+            if data_mode == "Live Data" and timeframe in tf_sec_map:
+                ui_refresh_sec = min(60, tf_sec_map[timeframe])
+
+            if hasattr(st, "fragment") and data_mode == "Live Data" and timeframe != "Manual":
+                @st.fragment(run_every=ui_refresh_sec)
+                def _auto_refresh_fragment():
+                    _render_live_panels()
+
+                _auto_refresh_fragment()
+            else:
+                _render_live_panels()
+
+    if tab_mcx.open:
+        with tab_mcx:
+            mcx_col1, mcx_col2, mcx_col3 = st.columns([1.2, 1, 1], vertical_alignment="bottom")
+            with mcx_col1:
+                mcx_filter = st.selectbox(
+                    "Select commodity",
+                    options=["ALL"] + [c["symbol"] for c in MCX_COMMODITIES],
+                    format_func=lambda x: "All 8 Commodities" if x == "ALL" else MCX_SYMBOL_LABELS.get(x, x),
+                    index=0,
+                    key="mcx_selected_commodity",
+                )
+            with mcx_col2:
+                mcx_mode = st.segmented_control(
+                    "Commodity data source",
+                    options=["Live Data", "Historical Data"],
+                    default="Live Data",
+                    required=True,
+                    key="mcx_data_mode",
+                )
+            with mcx_col3:
+                manual_mcx_fetch = st.button(
+                    "Fetch MCX hourly snapshot now",
+                    icon=":material/refresh:",
+                    key="mcx_manual_fetch",
+                    width="stretch",
+                )
+
+            mcx_hist_date = None
+            if mcx_mode == "Historical Data":
+                mcx_hist_date = st.date_input("Select MCX date", value=datetime.now(IST).date(), key="mcx_hist_date")
+
+            if not get_dhan_secrets():
+                st.info(
+                    "Live MCX Option Chain OI requires free DhanHQ Data API credentials (`client_id` & `access_token`) "
+                    "in **Sidebar → Configure Dhan MCX API**, because MCX India blocks automated scraping with HTTP 403 "
+                    "and Groww restricts MCX option chain endpoints. Active MCX Expiry Dates below are loaded live automatically.",
+                    title="Dhan MCX API setup needed for live CE/PE OI",
+                )
+
+            if manual_mcx_fetch:
+                with st.spinner("Fetching MCX commodity option chain hourly snapshot..."):
+                    targets = None if mcx_filter == "ALL" else [mcx_filter]
+                    saved_mcx, mcx_msg = collect_mcx_commodities_once(target_symbols=targets)
+                if saved_mcx > 0:
+                    st.success(mcx_msg)
+                else:
+                    st.warning(mcx_msg)
+
+            def _render_mcx_panels():
+                target_mcx_date = (
+                    mcx_hist_date.strftime("%Y-%m-%d")
+                    if (mcx_mode == "Historical Data" and mcx_hist_date)
+                    else datetime.now(IST).strftime("%Y-%m-%d")
+                )
+                meta_map = fetch_mcx_contract_metadata()
+                yf_quotes = fetch_mcx_yf_ref_prices()
+                all_mcx_recs = fetch_mcx_from_sqlite(target_mcx_date, commodity="ALL")
+
+                # Auto-populate initial hourly snapshot once if Dhan credentials are configured
+                if mcx_mode == "Live Data" and get_dhan_secrets():
+                    current_hr = datetime.now(IST).strftime("%H:00:00")
+                    has_current_hr = any(r.get("time") == current_hr for r in all_mcx_recs)
+                    mcx_init_set = st.session_state.setdefault("_mcx_initial_checked", set())
+                    hr_key = f"{target_mcx_date}:{current_hr}"
+                    if (not has_current_hr) and (hr_key not in mcx_init_set) and (is_mcx_market_open()[0] or bypass_market_hours):
+                        mcx_init_set.add(hr_key)
+                        with st.spinner("Capturing hourly MCX Option Chain OI snapshot..."):
+                            collect_mcx_commodities_once()
+                        all_mcx_recs = fetch_mcx_from_sqlite(target_mcx_date, commodity="ALL")
+
+                mcx_col_cfg = get_mcx_column_config()
+
+                st.markdown("### 🪙 MCX Commodities Overview — Latest Hourly Snapshot & Expiry Dates")
+                summary_df = build_mcx_summary_df(meta_map, all_mcx_recs, yf_quotes=yf_quotes)
+                st.dataframe(
+                    style_mcx_table(summary_df),
+                    column_config=mcx_col_cfg,
+                    width="stretch",
+                    hide_index=True,
+                    row_height=38,
+                    alt="Latest hourly MCX commodity option chain OI and active expiry dates for Gold, Silver, Crude Oil, and Natural Gas contracts",
+                )
+
+                st.markdown("### ⏱️ Hourly Option Chain OI History (With Date & Expiry)")
+                filtered_recs = (
+                    all_mcx_recs
+                    if mcx_filter == "ALL"
+                    else [r for r in all_mcx_recs if str(r.get("commodity", "")).upper() == mcx_filter]
+                )
+                hourly_df = build_mcx_hourly_df(filtered_recs)
+                if hourly_df.empty:
+                    st.info(
+                        f"No hourly MCX option chain OI records saved yet for {target_mcx_date}. "
+                        "Hourly snapshots are captured automatically once Dhan API credentials are configured."
+                    )
+                else:
+                    st.dataframe(
+                        style_mcx_table(hourly_df),
+                        column_config=mcx_col_cfg,
+                        width="stretch",
+                        hide_index=True,
+                        row_height=38,
+                        alt=f"Hourly MCX commodity option chain OI history for {mcx_filter} on {target_mcx_date}",
+                    )
+
+                with COLLECTOR_STATE_LOCK:
+                    snap_state = dict(COLLECTOR_STATE)
+                st.caption(
+                    f"MCX hourly collector: {snap_state['last_mcx_status']} | "
+                    f"Last MCX fetch: {snap_state['last_mcx_fetch_at'] or 'Pending'}"
+                )
+
+            if hasattr(st, "fragment") and mcx_mode == "Live Data":
+                @st.fragment(run_every=300)
+                def _mcx_auto_refresh_fragment():
+                    _render_mcx_panels()
+
+                _mcx_auto_refresh_fragment()
+            else:
+                _render_mcx_panels()
+
+
+def run_cli_collector():
+    """Headless mode: python app.py --collector"""
+    print(f"[{datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S IST')}] Starting headless NSE OI collector & Google Sheets sync...")
+    _background_collector_loop()
+
+
+if __name__ == "__main__":
+    if "--collector" in sys.argv:
+        run_cli_collector()
+    else:
+        run_streamlit_ui()

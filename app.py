@@ -2045,17 +2045,11 @@ def style_trending_oi_table(df_in):
 def get_sector_column_config():
     return {
         "Sector": st.column_config.TextColumn("Sector", alignment="left", width="medium"),
-<<<<<<< HEAD
         "First 15 Min": st.column_config.TextColumn("First 15 Min (%)", alignment="right"),
         "First 30 Min": st.column_config.TextColumn("First 30 Min (%)", alignment="right"),
         "First 1 Hour": st.column_config.TextColumn("First 1 Hour (%)", alignment="right"),
         "Last 15 Min": st.column_config.TextColumn("Last 15 Min (%)", alignment="right"),
         "Change (%)": st.column_config.NumberColumn("Day Change (%)", format="%+.2f%%", alignment="right"),
-=======
-        "Last Price": st.column_config.NumberColumn("Last Price", format="%,.2f", alignment="right"),
-        "Change": st.column_config.NumberColumn("Change", format="%+,.2f", alignment="right"),
-        "Change (%)": st.column_config.NumberColumn("Change (%)", format="%+.2f%%", alignment="right"),
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
         "Status": st.column_config.TextColumn("Status", alignment="center"),
     }
 
@@ -2089,15 +2083,9 @@ def style_sector_table(df_in):
     try:
         styler = df_disp.style
         styler = _apply_styler_map(
-<<<<<<< HEAD
             styler, lambda _: "font-weight: 700; color: #111827;", subset=["Sector"]
         )
         return _apply_styler_map(styler, _color_pct, subset=["First 15 Min", "First 30 Min", "First 1 Hour", "Last 15 Min", "Change (%)", "Status"])
-=======
-            styler, lambda _: "font-weight: 700; color: #111827;", subset=["Sector", "Last Price"]
-        )
-        return _apply_styler_map(styler, _color_pct, subset=["Change", "Change (%)", "Status"])
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
     except Exception:
         return df_disp
 
@@ -2558,7 +2546,6 @@ def _arrow_level(price, level):
     return f"{'▲' if price >= level else '▼'} {level:,.2f}"
 
 
-<<<<<<< HEAD
 def sector_intraday(spec, now_ist):
     """First 15m / 30m / 1h and last completed 15m candle change (%) for a sector index."""
     empty = {"First 15 Min": "--", "First 30 Min": "--", "First 1 Hour": "--", "Last 15 Min": "--"}
@@ -2595,8 +2582,6 @@ def fetch_sector_intraday():
     return pd.DataFrame(results)
 
 
-=======
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
 def heatmap_html(items, now_ist):
     boxes = []
     for item in items:
@@ -2607,11 +2592,7 @@ def heatmap_html(items, now_ist):
         alpha = 0.35 + 0.6 * min(abs(chg) / 2.0, 1.0)
         bg = f"rgba(21,128,61,{alpha:.2f})" if chg > 0 else (
             f"rgba(185,28,28,{alpha:.2f})" if chg < 0 else "rgba(75,85,99,0.8)")
-<<<<<<< HEAD
         title = item["name"] + (f" ({item['weight']:.2f}%)" if item["weight"] is not None else "")
-=======
-        weight = f"{item['weight']:.2f}%" if item["weight"] is not None else "--"
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
         rows = [
             ("First 30m", _arrow_pct(m["first30"], "first30" in m["forming"])),
             ("Second 30m", _arrow_pct(m["second30"], "second30" in m["forming"])),
@@ -2620,22 +2601,15 @@ def heatmap_html(items, now_ist):
             ("VWAP (15m)", _arrow_level(ltp, m["vwap"])),
         ]
         body = "".join(
-<<<<<<< HEAD
             '<div style="display:flex;justify-content:space-between;gap:8px;background:#FFFFFF;'
             'color:#111827;padding:4px 8px;font-size:15px;font-weight:800;">'
             f'<span>{label}</span><b style="font-weight:900;color:'
-=======
-            '<div style="display:flex;justify-content:space-between;gap:6px;background:#FFFFFF;'
-            'color:#111827;padding:2px 6px;font-size:12px;">'
-            f'<span>{label}</span><b style="color:'
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
             f'{"#15803D" if value.startswith("▲") else "#B91C1C" if value.startswith("▼") else "#374151"};">'
             f'{value}</b></div>'
             for label, value in rows
         )
         price = f"₹{ltp:,.2f}" if ltp else "₹ --"
         boxes.append(
-<<<<<<< HEAD
             f'<div style="background:{bg};border-radius:10px;padding:12px;color:#FFFFFF;">'
             f'<div style="font-size:20px;font-weight:900;">{title}</div>'
             f'<div style="font-size:26px;font-weight:900;margin:2px 0 8px;">{price} '
@@ -2643,16 +2617,6 @@ def heatmap_html(items, now_ist):
         )
     return ('<div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));'
             f'gap:12px;margin-bottom:6px;">{"".join(boxes)}</div>')
-=======
-            f'<div style="background:{bg};border-radius:8px;padding:8px;color:#FFFFFF;">'
-            f'<div style="font-size:12px;">Nifty 50 weight: <b>{weight}</b></div>'
-            f'<div style="font-size:15px;font-weight:800;">{item["name"]}</div>'
-            f'<div style="font-size:18px;font-weight:800;margin-bottom:4px;">{price} '
-            f'<span style="font-size:12px;">({chg:+.2f}%)</span></div>{body}</div>'
-        )
-    return ('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));'
-            f'gap:8px;margin-bottom:6px;">{"".join(boxes)}</div>')
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
 
 
 # India VIX monitor
@@ -2797,14 +2761,10 @@ def detect_rsi_divergence(bars, pivot=3, recent=8, max_gap=60):
         # Price made a further extreme while RSI did not.
         if price[b] > price[a] and rsi[b] * sign < rsi[a] * sign:
             found.append((b, label))
-<<<<<<< HEAD
     if not found:
         return None
     b, label = max(found)
     return label, bars.index[b]
-=======
-    return max(found)[1] if found else None
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
 
 
 @st.cache_data(ttl=900, show_spinner="Scanning F&O stocks and commodities for 4H RSI divergence...")
@@ -2826,15 +2786,11 @@ def scan_rsi_divergence():
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(_scan, jobs))
-<<<<<<< HEAD
     hits = sorted((r for r in results if r[2]), key=lambda r: r[2][1], reverse=True)
     rows = [
         {"Stock": name, "Divergence": div[0], "Date & Time (IST)": div[1].strftime("%d-%b-%Y %H:%M")}
         for name, _, div in hits
     ]
-=======
-    rows = [{"Stock": name, "Divergence": div} for name, _, div in results if div]
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
     return {
         "rows": rows, "scanned": sum(ok for _, ok, _ in results), "total": len(jobs),
         "live_list": live_list, "at": now_ist.strftime("%H:%M"),
@@ -2860,10 +2816,7 @@ def render_divergence_table():
     note = "" if scan["live_list"] else " Live F&O list unavailable, so only NIFTY 50 stocks were scanned."
     st.caption(
         f"Scanned {scan['scanned']}/{scan['total']} symbols at {scan['at']} IST. "
-<<<<<<< HEAD
         "Date & Time is the start of the 4-hour candle that made the latest swing high/low. "
-=======
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
         "Commodities use COMEX/NYMEX futures as a proxy for MCX." + note
     )
 
@@ -3292,12 +3245,9 @@ def run_streamlit_ui():
                 st.markdown("### 🏭 Sectoral Current Position (%)")
                 sector_df = fetch_sectoral_positions()
                 sector_df["Sector"] = sector_df["Sector"].map(lambda n: with_weight(n, SECTOR_WEIGHTS))
-<<<<<<< HEAD
                 sector_df = pd.concat(
                     [sector_df[["Sector"]], fetch_sector_intraday(), sector_df[["Change (%)"]]], axis=1
                 )
-=======
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
                 st.dataframe(
                     style_sector_table(sector_df),
                     column_config=get_sector_column_config(),
@@ -3306,11 +3256,7 @@ def run_streamlit_ui():
                     row_height=38,
                     alt="Current intraday percentage change and directional status across major NSE sectoral indices",
                 )
-<<<<<<< HEAD
                 st.caption("Bracketed figures: NIFTY 50 sector weight, factsheet of 30-Nov-2026. Opening windows are open-to-close of 15-minute candles from 09:15 (* = still forming); Day Change (%) is vs previous close.")
-=======
-                st.caption("Bracketed figures: NIFTY 50 sector weight, factsheet of 30-Nov-2026.")
->>>>>>> 8a0d9d78115882f1fc287b5a4b29cb4d971a2bb9
 
                 render_divergence_table()
 

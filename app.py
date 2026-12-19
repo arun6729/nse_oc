@@ -3408,6 +3408,148 @@ def render_auto_refresh_watchdog(every_sec):
         components.html(f"<script>/* {stamp} */ try {{ {script('window.parent')} }} catch (e) {{}}</script>", height=0)
 
 
+# One-click "copy everything" market snapshot
+def _fmt_pct(v):
+    return "--" if v is None else f"{v:+.2f}%"
+
+
+def snapshot_ad_text(ad_list):
+    hist = fetch_ad_history()
+    live = {**{k: v for k, v in hist["live_pct"].items() if v is not None}, **fetch_index_pct_map()}
+    current = {row["index"]: row for row in ad_list}
+    lines = ["INDEX ADVANCE / DECLINE (index % vs previous close; A=advances D=declines U=unchanged)"]
+    for idx in AD_ORDER:
+        parts = []
+        for label, _ in AD_WINDOWS:
+            d = hist["data"].get(idx, {}).get(label, {})
+            c = d.get("counts")
+            parts.append(f"{label}: {_fmt_pct(d.get('pct'))} " + (f"(A{c[0]} D{c[1]} U{c[2]})" if c else "(pending)"))
+        cur = current.get(idx)
+        if cur:
+            bias = "Bullish" if cur["advances"] > cur["declines"] else ("Bearish" if cur["advances"] < cur["declines"] else "Neutral")
+            parts.append(f"Current: {_fmt_pct(live.get(idx))} (A{cur['advances']} D{cur['declines']} U{cur['unchanged']}) {bias}")
+        lines.append(f"- {idx}: " + " | ".join(parts))
+    return "\n".join(lines)
+
+
+def snapshot_opening_range_text():
+    lines = ["30-MIN OPENING RANGE (09:15-09:45)"]
+    for r in fetch_opening_range_table():
+        rng = f"{r['low']:,.2f} - {r['high']:,.2f}" if r["low"] is not None and r["high"] is not None else "n/a"
+        spot = f"{r['spot']:,.2f}" if r["spot"] else "n/a"
+        extra = ""
+        if r["status"] == "ABOVE":
+            extra = f" (+{r['spot'] - r['high']:,.2f} pts)"
+        elif r["status"] == "BELOW":
+            extra = f" (-{r['low'] - r['spot']:,.2f} pts)"
+        lines.append(f"- {r['index']}: range {rng} | spot {spot} | {r['status']}{extra}")
+    return "\n".join(lines)
+
+
+def snapshot_heavyweights_text(symbol, items):
+    now_ist = datetime.now(IST)
+    lines = [f"TOP 8 HEAVYWEIGHTS OF {symbol} (weights: {items[0]['weight_note'] or 'n/a'})"]
+    for item in items:
+        m = heavyweight_metrics(
+            fetch_candles(f"{YF_ALIAS.get(item['code'], item['code'])}.NS", "15m", "5d"), now_ist)
+        ltp = item["ltp"] or m["close"] or 0.0
+        weight = f" ({item['weight']:.2f}%)" if item["weight"] is not None else ""
+
+        def level(value):
+            return "n/a" if value is None else f"{value:,.2f} ({'price above' if ltp >= value else 'price below'})"
+
+        lines.append(
+            f"- {item['name']}{weight}: LTP {ltp:,.2f} ({item['chg_pct']:+.2f}%) | first 30m {_fmt_pct(m['first30'])} | "
+            f"second 30m {_fmt_pct(m['second30'])} | last 15m ({m['last15_at'] or '--'}) {_fmt_pct(m['last15'])} | "
+            f"9EMA(15m) {level(m['ema9'])} | VWAP(15m) {level(m['vwap'])}")
+    return "\n".join(lines)
+
+
+def snapshot_divergence_text():
+    tf_label = st.session_state.get("div_timeframe", "4 Hour")
+    scan = scan_rsi_divergence(4 if tf_label == "4 Hour" else 1)
+    lines = [f"CLASSIC RSI DIVERGENCE - F&O STOCKS & COMMODITIES ({tf_label}, scanned {scan['scanned']}/{scan['total']})"]
+    lines += [f"- {r['Stock']}: {r['Divergence']} at {r['Date & Time (IST)']}" for r in scan["rows"]] or ["- none"]
+    return "\n".join(lines)
+
+
+def snapshot_scorecard_text():
+    movers, source = fetch_fno_movers()
+    gainers = sorted((m for m in movers if m[1] > 0), key=lambda m: m[1], reverse=True)[:5]
+    losers = sorted((m for m in movers if m[1] < 0), key=lambda m: m[1])[:5]
+    now_ist = datetime.now(IST)
+    lines = [f"F&O TOP 5 GAINERS & LOSERS SCORECARD (ranked by % change, {source}; criteria: Price, Vol, VWAP, 9-EMA, PDH/L)"]
+    for title, picks, side in (("Gainers", gainers, "gain"), ("Losers", losers, "lose")):
+        lines.append(f"{title}:")
+        for sym, pct, ltp in picks:
+            card = evaluate_scorecard(fetch_candles(f"{sym}.NS", "15m", "5d"), side, now_ist)
+            res = card["res"]
+            score = sum(r["state"] == "pass" for r in res.values())
+            issues = [r["why"] for r in res.values() if r["state"] != "pass" and r["why"]]
+            lines.append(f"- {sym} {pct:+.2f}% @ {card['ltp'] or ltp:,.2f}: {score}/5"
+                         + (" | " + "; ".join(issues) if issues else " | all criteria met"))
+        if not picks:
+            lines.append("- none")
+    return "\n".join(lines)
+
+
+def snapshot_vix_text():
+    with VIX_LOCK:
+        state = dict(VIX_STATE)
+    if state["ltp"] is None:
+        return "INDIA VIX: no reading yet"
+    text = f"INDIA VIX: {state['ltp']:,.2f}, current 15-min change {state['live_pct']:+.2f}%"
+    if state["alerts"]:
+        text += " | alerts today: " + "; ".join(f"{at} {pct:+.2f}%" for at, pct, _, _ in state["alerts"])
+    return text
+
+
+def render_copy_snapshot(slot, symbol, data_mode, sections):
+    """Fill `slot` with a button that copies the whole page's data as plain text."""
+    from html import escape
+    now_ist = datetime.now(IST)
+    text = "\n\n".join(
+        [f"MARKET SNAPSHOT | selected index: {symbol} | {data_mode} | {now_ist.strftime('%d-%b-%Y %H:%M:%S')} IST",
+         snapshot_vix_text()] + [sec for sec in sections if sec]
+    )
+    button = (
+        '<button id="nd-copy-btn" type="button" style="background:linear-gradient(180deg,#2A5FA5,#1E4E8C);'
+        'color:#FFFFFF;border:none;border-radius:10px;padding:10px 22px;font-size:16px;font-weight:800;cursor:pointer;">'
+        '📋 Copy Market Snapshot</button> '
+        '<span id="nd-copy-msg" style="font-weight:700;color:#15803D;margin-left:10px;"></span>'
+    )
+    script = """
+    (function () {
+      if (window.__ndCopyBound) return;
+      window.__ndCopyBound = true;
+      function done(ok) {
+        var m = document.getElementById('nd-copy-msg');
+        if (m) { m.style.color = ok ? '#15803D' : '#B91C1C'; m.textContent = ok ? '✅ Copied! Paste it in the chat.' : '❌ Copy blocked - use the text box below.'; setTimeout(function () { m.textContent = ''; }, 3500); }
+      }
+      function fallback(t) {
+        var a = document.createElement('textarea'); a.value = t; a.style.position = 'fixed'; a.style.opacity = '0';
+        document.body.appendChild(a); a.select(); var ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(a); done(ok);
+      }
+      document.addEventListener('click', function (e) {
+        if (!e.target.closest || !e.target.closest('#nd-copy-btn')) return;
+        var src = document.getElementById('nd-snap-text'); if (!src) return;
+        var t = src.value;
+        if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(t).then(function () { done(true); }, function () { fallback(t); }); }
+        else { fallback(t); }
+      });
+    })();"""
+    with slot.container():
+        try:
+            st.html(f'{button}<textarea id="nd-snap-text" readonly style="display:none">{escape(text)}</textarea>'
+                    f'<script>{script}</script>', unsafe_allow_javascript=True)
+        except TypeError:  # older Streamlit: use the code box below instead
+            pass
+        with st.expander("📄 Snapshot text (use the copy icon at the top-right of this box if the button is blocked)"):
+            st.code(text, language=None, wrap_lines=True)
+
+
 # ---------------------------------------------------------------------------
 # Streamlit UI
 # ---------------------------------------------------------------------------
@@ -3684,21 +3826,26 @@ def run_streamlit_ui():
                 selected_date = st.date_input("Select historical date", value=datetime.now(IST).date(), key="nse_hist_date")
 
             def _render_live_panels():
+                copy_slot = st.empty()
+                snap = []
                 render_vix_line()
 
                 # Requirement 2: One-line Advance / Decline Ratio for each of the 4 indices
                 st.markdown("#### 📈 Index Advance / Decline Ratio")
                 ad_list = fetch_all_advance_declines()
                 render_ad_table(ad_list)
+                snap.append(snapshot_ad_text(ad_list))
 
                 # Nifty 50 Spot vs 9:15 AM - 9:45 AM Range Line
                 render_opening_range_table()
+                snap.append(snapshot_opening_range_text())
 
                 # Top 7 Heavyweight Stocks
                 st.markdown(f"#### 🏢 The Top 8 Heavyweight Stocks ({symbol})")
                 top8 = fetch_top7_heavyweights(symbol)
                 if top8:
                     st.markdown(heatmap_html(top8, datetime.now(IST)), unsafe_allow_html=True)
+                    snap.append(snapshot_heavyweights_text(symbol, top8))
                     st.caption(
                         f"{symbol} weights: {top8[0]['weight_note'] or 'n/a'}. 30m and 15m figures are candle open-to-close. "
                         "▲/▼ on 9 EMA and VWAP means price is above/below. * = candle still forming."
@@ -3721,6 +3868,7 @@ def run_streamlit_ui():
                     row_height=38,
                     alt="Current intraday percentage change and directional status across major NSE sectoral indices",
                 )
+                snap.append("SECTORAL CURRENT POSITION (%) (Sector weight in NIFTY 50 in brackets)\n" + sector_df.to_string(index=False))
                 st.caption("Bracketed figures: NIFTY 50 sector weight, factsheet of 30-Nov-2026. Opening windows are open-to-close of 15-minute candles from 09:15 (* = still forming); Day Change (%) is vs previous close.")
 
                 # Three Trending OI Tables (Current Week, Next Week, Current Month)
@@ -3764,6 +3912,8 @@ def run_streamlit_ui():
                 for exp_type, _, heading in EXPIRY_TYPES:
                     recs = _load_records_for_view(symbol, target_date, exp_type, db_source)
                     df_oi = build_trending_oi_df(recs, timeframe)
+                    if not df_oi.empty:
+                        snap.append(f"{heading} ({symbol}, {target_date}, {timeframe})\n" + df_oi.to_string(index=False))
                     st.markdown(f"### {heading}")
                     if df_oi.empty:
                         st.info(f"No records available yet for {exp_type.replace('_', ' ')} ({symbol} on {target_date}).")
@@ -3778,8 +3928,11 @@ def run_streamlit_ui():
                         )
 
                 render_divergence_table()
+                snap.append(snapshot_divergence_text())
 
                 render_fno_scorecards()
+                snap.append(snapshot_scorecard_text())
+                render_copy_snapshot(copy_slot, symbol, data_mode, snap)
 
                 with COLLECTOR_STATE_LOCK:
                     snap_state = dict(COLLECTOR_STATE)

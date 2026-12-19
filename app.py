@@ -87,6 +87,14 @@ STOCK_DISPLAY_NAMES = {
     "HDFCBANK": "HDFC Bank", "ICICIBANK": "ICICI Bank", "RELIANCE": "Reliance",
     "BHARTIARTL": "Bharti Airtel", "LT": "L&T", "SBIN": "SBI", "INFY": "Infosys",
     "AXISBANK": "Axis Bank", "KOTAKBANK": "Kotak Bank",
+    "BAJFINANCE": "Bajaj Finance", "BAJAJFINSV": "Bajaj Finserv", "INDUSINDBK": "IndusInd Bank",
+    "BANKBARODA": "Bank of Baroda", "CANBK": "Canara Bank", "PNB": "PNB", "SBILIFE": "SBI Life",
+    "HDFCLIFE": "HDFC Life", "SHRIRAMFIN": "Shriram Finance", "MAXHEALTH": "Max Healthcare",
+    "INDHOTEL": "Indian Hotels", "PERSISTENT": "Persistent", "FEDERALBNK": "Federal Bank",
+    "DIXON": "Dixon Tech", "CUMMINSIND": "Cummins India", "HDFCAMC": "HDFC AMC",
+    "GODREJPROP": "Godrej Properties", "IDFCFIRSTB": "IDFC First Bank", "AUBANK": "AU Small Finance",
+    "COFORGE": "Coforge", "LUPIN": "Lupin", "POLYCAB": "Polycab", "TCS": "TCS", "ITC": "ITC",
+    "CHOLAFIN": "Cholamandalam", "PFC": "PFC", "RECLTD": "REC", "MUTHOOTFIN": "Muthoot Finance",
 }
 
 INDEX_TOP_7_MAP = {
@@ -99,6 +107,7 @@ INDEX_TOP_7_MAP = {
         ("Axis Bank", "AXISBANK"),
         ("IndusInd Bank", "INDUSINDBK"),
         ("Bank of Baroda", "BANKBARODA"),
+        ("Canara Bank", "CANBK"),
     ],
     "FINNIFTY": [
         ("HDFC Bank", "HDFCBANK"),
@@ -108,6 +117,7 @@ INDEX_TOP_7_MAP = {
         ("SBI", "SBIN"),
         ("Axis Bank", "AXISBANK"),
         ("Bajaj Finserv", "BAJAJFINSV"),
+        ("SBI Life", "SBILIFE"),
     ],
     "MIDCPNIFTY": [
         ("Max Healthcare", "MAXHEALTH"),
@@ -117,6 +127,7 @@ INDEX_TOP_7_MAP = {
         ("Dixon Tech", "DIXON"),
         ("Cummins India", "CUMMINSIND"),
         ("HDFC AMC", "HDFCAMC"),
+        ("Godrej Properties", "GODREJPROP"),
     ],
 }
 
@@ -1277,14 +1288,46 @@ def indicator_dots_html(ltp, levels):
     return f'<div style="display:flex;gap:12px;flex-wrap:wrap;margin:2px 0 10px;">{"".join(dots)}</div>'
 
 
+NSE_INDEX_API_NAMES = {
+    "BANKNIFTY": "NIFTY BANK", "FINNIFTY": "NIFTY FINANCIAL SERVICES", "MIDCPNIFTY": "NIFTY MIDCAP SELECT",
+}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_index_top_weights(symbol):
+    """Top 8 stocks of BANKNIFTY / FINNIFTY / MIDCPNIFTY by free-float market cap share (approximate)."""
+    index_name = NSE_INDEX_API_NAMES[symbol]
+    url = f"https://www.nseindia.com/api/equity-stockIndices?index={requests.utils.quote(index_name)}"
+    for attempt in range(2):
+        try:
+            res = _get_nse_session(force_refresh=attempt > 0).get(url, timeout=8)
+            res.raise_for_status()
+            caps = {
+                str(row["symbol"]): float(row.get("ffmc") or 0)
+                for row in res.json().get("data", [])
+                if row.get("symbol") and not str(row["symbol"]).upper().startswith("NIFTY")
+            }
+            total = sum(caps.values())
+            if total > 0 and sum(1 for v in caps.values() if v > 0) >= 8:
+                top = sorted(caps.items(), key=lambda kv: kv[1], reverse=True)[:8]
+                return [(c, v / total * 100) for c, v in top], "live from NSE India (free-float market cap share, approximate)"
+        except Exception:
+            pass
+    return [(code, None) for _, code in INDEX_TOP_7_MAP.get(symbol, [])], "unavailable (live NSE call failed)"
+
+
 def fetch_top7_heavyweights(symbol):
-    weights, note = {}, ""
-    if symbol.upper() == "NIFTY":
+    """Top 8 heavyweight stocks (with index weight) for any tracked index."""
+    symbol = symbol.upper()
+    if symbol == "NIFTY":
         ranked, note = fetch_nifty_top7_weights()
-        weights = dict(ranked)
-        stocks = [(STOCK_DISPLAY_NAMES.get(c, c), c) for c, _ in ranked]
+    elif symbol in NSE_INDEX_API_NAMES:
+        ranked, note = fetch_index_top_weights(symbol)
     else:
-        stocks = INDEX_TOP_7_MAP.get(symbol.upper(), [])
+        ranked, note = [(code, None) for _, code in INDEX_TOP_7_MAP.get(symbol, [])], ""
+    weights = dict(ranked)
+    fallback_names = {code: name for name, code in INDEX_TOP_7_MAP.get(symbol, [])}
+    stocks = [(STOCK_DISPLAY_NAMES.get(c, fallback_names.get(c, c)), c) for c, _ in ranked]
 
     def _load(stock):
         name, code = stock
@@ -1293,7 +1336,7 @@ def fetch_top7_heavyweights(symbol):
             "levels": fetch_ema9_vwap(code), **get_live_stock_quote(code),
         }
 
-    with ThreadPoolExecutor(max_workers=7) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         return list(pool.map(_load, stocks))
 
 
@@ -2585,7 +2628,7 @@ def fetch_sector_intraday():
 def heatmap_html(items, now_ist):
     boxes = []
     for item in items:
-        m = heavyweight_metrics(fetch_candles(f"{item['code']}.NS", "15m", "5d"), now_ist)
+        m = heavyweight_metrics(fetch_candles(f"{YF_ALIAS.get(item['code'], item['code'])}.NS", "15m", "5d"), now_ist)
         ltp = item["ltp"] or m["close"] or 0.0
         chg = item["chg_pct"]
         # Box shade follows the day's % change (full intensity at 2%).
@@ -3071,108 +3114,188 @@ def render_fno_scorecards():
 
 # Index A/D history and 30-minute opening range table
 YF_ALIAS = {"TATAMOTORS": "TMPV"}  # Tata Motors demerger: passenger-vehicle entity
-AD_WINDOWS = (("First 15 Min", dtime(9, 30)), ("First 30 Min", dtime(9, 45)), ("First 1 Hour", dtime(10, 15)))
+AD_WINDOWS = (("First 30 Min", dtime(9, 45)), ("First 60 Min", dtime(10, 15)), ("First 90 Min", dtime(10, 45)))
 AD_ORDER = ["NIFTY 50", "BANKNIFTY", "MIDCPNIFTY", "FINNIFTY"]
+AD_INDEX_YF = {
+    "NIFTY 50": ["^NSEI"], "BANKNIFTY": ["^NSEBANK"],
+    "MIDCPNIFTY": ["NIFTY_MID_SELECT.NS"], "FINNIFTY": ["NIFTY_FIN_SERVICE.NS"],
+}
+AD_ICONS = {"NIFTY 50": "📊", "BANKNIFTY": "🏦", "MIDCPNIFTY": "🗂️", "FINNIFTY": "💹"}
+TABLE_BOX = ("background:#F4F8FD;border:1px solid #D6E2F1;border-radius:16px;padding:8px;"
+             "box-shadow:0 2px 8px rgba(30,78,140,0.10);margin-bottom:8px;")
+TABLE_HEAD = ("background:linear-gradient(180deg,#2A5FA5,#1E4E8C);color:#FFFFFF;padding:12px 6px;"
+              "font-size:19px;font-weight:900;text-align:center;border-radius:10px;")
 
 
-def _ad_counts(changes):
+def _window_close(day, session, end, now_ist):
+    """Close of the 15-min candle that ends at `end`, or None if that time has not been reached."""
+    end_ts = pd.Timestamp(datetime.combine(session, end), tz=IST)
+    if session == now_ist.date() and now_ist < end_ts:
+        return None
+    bar = day[day.index == end_ts - pd.Timedelta(minutes=15)]
+    return None if bar.empty else float(bar["close"].iloc[0])
+
+
+def _counts(changes):
     adv = sum(c > 0 for c in changes)
     dec = sum(c < 0 for c in changes)
-    unch = len(changes) - adv - dec
-    return adv, dec, unch, (round(adv / dec, 2) if dec > 0 else float(adv))
+    return adv, dec, len(changes) - adv - dec
 
 
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_ad_history():
     """
-    A/D snapshot of each index's constituents at 09:30, 09:45 and 10:15: price at that moment
-    versus the previous close. Rebuilt from 15-minute candles, so it survives app restarts.
+    At 09:45, 10:15 and 10:45: advances / declines / unchanged of each index's constituents and the
+    index's own % change, both versus the previous close. Rebuilt from 15-minute candles.
     """
     now_ist = datetime.now(IST)
     codes = sorted({c for spec in ADV_DEC_INDEX_MAP.values() for c in spec["constituents"]})
 
-    def _snap(code):
-        df = _to_15m(fetch_candles(f"{YF_ALIAS.get(code, code)}.NS", "15m", "5d"))
+    def _prepared(ticker):
+        df = _to_15m(fetch_candles(ticker, "15m", "5d"))
         if df.empty:
-            return code, None, None
+            return None
         session = df.index[-1].date()
         prev = df[df.index.date < session]
         if prev.empty:
-            return code, None, None
-        prev_close = float(prev["close"].iloc[-1])
-        day = df[df.index.date == session]
+            return None
+        return df[df.index.date == session], session, float(prev["close"].iloc[-1]), float(df["close"].iloc[-1])
+
+    def _stock(code):
+        prep = _prepared(f"{YF_ALIAS.get(code, code)}.NS")
+        if not prep:
+            return code, None
+        day, session, prev_close, _ = prep
         out = {}
         for label, end in AD_WINDOWS:
-            end_ts = pd.Timestamp(datetime.combine(session, end), tz=IST)
-            bar = day[day.index == end_ts - pd.Timedelta(minutes=15)]
-            if bar.empty or (session == now_ist.date() and now_ist < end_ts):
-                out[label] = None
-            else:
-                out[label] = float(bar["close"].iloc[0]) - prev_close
-        return code, out, session
+            close = _window_close(day, session, end, now_ist)
+            out[label] = None if close is None else close - prev_close
+        return code, out
+
+    def _index(idx):
+        for ticker in AD_INDEX_YF[idx]:
+            prep = _prepared(ticker)
+            if prep:
+                day, session, prev_close, last = prep
+                out = {}
+                for label, end in AD_WINDOWS:
+                    close = _window_close(day, session, end, now_ist)
+                    out[label] = None if close is None else (close / prev_close - 1) * 100
+                out["live"] = (last / prev_close - 1) * 100
+                return idx, out, session
+        return idx, {}, None
 
     with ThreadPoolExecutor(max_workers=12) as pool:
-        snaps = {code: (out, session) for code, out, session in pool.map(_snap, codes)}
-    sessions = [v[1] for v in snaps.values() if v[1]]
-    result = {}
+        stock_snaps = dict(pool.map(_stock, codes))
+        index_snaps = {idx: (out, session) for idx, out, session in pool.map(_index, AD_ORDER)}
+    data = {}
     for idx, spec in ADV_DEC_INDEX_MAP.items():
-        result[idx] = {}
+        data[idx] = {}
         for label, _ in AD_WINDOWS:
-            changes = [snaps[c][0][label] for c in spec["constituents"]
-                       if snaps[c][0] and snaps[c][0][label] is not None]
-            result[idx][label] = _ad_counts(changes) if changes else None
-    return {"data": result, "session": max(sessions) if sessions else None}
+            changes = [stock_snaps[c][label] for c in spec["constituents"]
+                       if stock_snaps.get(c) and stock_snaps[c][label] is not None]
+            data[idx][label] = {
+                "counts": _counts(changes) if changes else None,
+                "pct": index_snaps.get(idx, ({}, None))[0].get(label),
+            }
+    sessions = [v[1] for v in index_snaps.values() if v[1]]
+    return {
+        "data": data, "session": max(sessions) if sessions else None,
+        "live_pct": {idx: v[0].get("live") for idx, v in index_snaps.items()},
+    }
 
 
-def _ad_cell(counts, bias=""):
-    if counts is None:
-        return ('<td style="background:#F3F4F6;color:#6B7280;text-align:center;padding:14px 8px;'
-                'font-size:22px;font-weight:900;">⏳ --</td>')
-    adv, dec, unch, ratio = counts
-    bg, fg = (("#DCFCE7", "#14532D") if ratio > 1 else ("#FEE2E2", "#7F1D1D") if ratio < 1
-              else ("#F3F4F6", "#1F2937"))
-    bias_html = f'<div style="font-size:16px;font-weight:900;margin-top:2px;">{bias}</div>' if bias else ""
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_index_pct_map():
+    """Live index % change from NSE allIndices."""
+    nse_map = _fetch_nse_all_indices()
+    out = {}
+    for idx, spec in ADV_DEC_INDEX_MAP.items():
+        for name in spec["nse_names"]:
+            hit = nse_map.get(name.upper())
+            if hit and hit.get("percentChange") is not None:
+                out[idx] = float(hit["percentChange"])
+                break
+    return out
+
+
+def _ad_cell(counts, pct, bias=None):
+    if counts is None and pct is None:
+        return ('<td style="background:#F3F4F6;color:#6B7280;text-align:center;padding:16px 8px;'
+                'font-size:22px;font-weight:900;border-radius:14px;border:1px solid #E5E7EB;">⏳ --</td>')
+    if pct is None:
+        pct_html, tone = '<span style="color:#6B7280;">--</span>', 0
+    else:
+        tone = 1 if pct > 0 else (-1 if pct < 0 else 0)
+        arrow = "▲" if tone > 0 else ("▼" if tone < 0 else "●")
+        col = "#15803D" if tone > 0 else ("#B91C1C" if tone < 0 else "#4B5563")
+        pct_html = f'<span style="color:{col};">{arrow} {pct:+.2f}%</span>'
+    bg, border = {1: ("linear-gradient(180deg,#F0FDF4,#DCFCE7)", "#86EFAC"),
+                  -1: ("linear-gradient(180deg,#FEF2F2,#FEE2E2)", "#FCA5A5"),
+                  0: ("linear-gradient(180deg,#F9FAFB,#F3F4F6)", "#D1D5DB")}[tone]
+    count_html = ""
+    if counts:
+        adv, dec, unch = counts
+        count_html = (
+            '<div style="font-size:18px;font-weight:900;margin-top:4px;">'
+            f'<span style="color:#15803D;">▲{adv}</span>&nbsp;&nbsp;'
+            f'<span style="color:#B91C1C;">▼{dec}</span>&nbsp;&nbsp;'
+            f'<span style="color:#4B5563;">●{unch}</span></div>')
+    pill = ""
+    if bias:
+        pbg = {"Bullish": "#15803D", "Bearish": "#B91C1C"}.get(bias, "#6B7280")
+        sym = {"Bullish": "▲", "Bearish": "▼"}.get(bias, "●")
+        pill = (f'<div style="margin-top:6px;"><span style="background:{pbg};color:#FFFFFF;padding:3px 14px;'
+                f'border-radius:8px;font-size:15px;font-weight:900;">{sym} {bias}</span></div>')
     return (
-        f'<td style="background:{bg};color:{fg};text-align:center;padding:12px 8px;">'
-        f'<div style="font-size:30px;font-weight:900;line-height:1.1;">{ratio:.2f}</div>'
-        '<div style="font-size:17px;font-weight:800;margin-top:4px;">'
-        f'<span style="color:#15803D;">▲{adv}</span>&nbsp;&nbsp;'
-        f'<span style="color:#B91C1C;">▼{dec}</span>&nbsp;&nbsp;'
-        f'<span style="color:#4B5563;">●{unch}</span></div>{bias_html}</td>'
+        f'<td style="background:{bg};border:1px solid {border};border-radius:14px;text-align:center;padding:10px 6px;">'
+        f'<div style="font-size:28px;font-weight:900;line-height:1.15;">{pct_html}</div>{count_html}{pill}</td>'
     )
 
 
 def render_ad_table(ad_list):
     hist = fetch_ad_history()
+    live_pct = {**{k: v for k, v in hist["live_pct"].items() if v is not None}, **fetch_index_pct_map()}
     current = {row["index"]: row for row in ad_list}
     head = "".join(
-        f'<th style="background:#1F2937;color:#FFFFFF;padding:12px 6px;font-size:19px;font-weight:900;'
-        f'text-align:center;">{h}</th>'
-        for h in ["Index", "First 15 Min", "First 30 Min", "First 1 Hour", "Current Status"]
+        f'<th style="{TABLE_HEAD}">{h}</th>'
+        for h in ["Index", "First 30 Min", "First 60 Min", "First 90 Min", "Current Status"]
     )
     body = ""
     for idx in AD_ORDER:
         cur = current.get(idx)
-        cur_counts = (cur["advances"], cur["declines"], cur["unchanged"], cur["ratio"]) if cur else None
-        bias = ""
-        if cur_counts:
-            bias = "▲ Bullish" if cur_counts[3] > 1 else ("▼ Bearish" if cur_counts[3] < 1 else "● Neutral")
-        cells = "".join(_ad_cell(hist["data"].get(idx, {}).get(label)) for label, _ in AD_WINDOWS)
-        name = idx if idx == "NIFTY 50" else with_weight(idx, INDEX_WEIGHTS)
+        cur_counts, bias = None, None
+        if cur:
+            cur_counts = (cur["advances"], cur["declines"], cur["unchanged"])
+            bias = "Bullish" if cur["advances"] > cur["declines"] else (
+                "Bearish" if cur["advances"] < cur["declines"] else "Neutral")
+        cells = "".join(
+            _ad_cell(hist["data"].get(idx, {}).get(label, {}).get("counts"),
+                     hist["data"].get(idx, {}).get(label, {}).get("pct"))
+            for label, _ in AD_WINDOWS
+        )
+        weight = INDEX_WEIGHTS.get(idx)
+        weight_html = ""
+        if idx != "NIFTY 50":
+            weight_html = (f'<div style="font-size:14px;font-weight:700;color:#6B7280;">'
+                           f'({weight:.2f}%)</div>' if weight is not None else
+                           '<div style="font-size:14px;font-weight:700;color:#6B7280;">(N/A)</div>')
         body += (
-            f'<tr><td style="background:#FFFFFF;color:#111827;padding:12px 10px;font-weight:900;'
-            f'font-size:22px;">{name}</td>{cells}{_ad_cell(cur_counts, bias)}</tr>'
+            '<tr><td style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;padding:10px 12px;">'
+            f'<div style="display:flex;align-items:center;gap:10px;"><span style="font-size:28px;">{AD_ICONS[idx]}</span>'
+            f'<div><div style="font-size:21px;font-weight:900;color:#111827;line-height:1.15;">{idx}</div>{weight_html}</div></div></td>'
+            f'{cells}{_ad_cell(cur_counts, live_pct.get(idx), bias)}</tr>'
         )
     st.markdown(
-        '<table style="width:100%;table-layout:fixed;border-collapse:separate;border-spacing:5px;">'
-        f'<tr>{head}</tr>{body}</table>', unsafe_allow_html=True)
+        f'<div style="{TABLE_BOX}"><table style="width:100%;table-layout:fixed;border-collapse:separate;'
+        f'border-spacing:6px;"><tr>{head}</tr>{body}</table></div>', unsafe_allow_html=True)
     note = ""
     if hist["session"] and hist["session"] != datetime.now(IST).date():
         note = f" History shown is for the last session ({hist['session'].strftime('%d-%b-%Y')})."
     st.caption(
-        "Each cell: A/D ratio with ▲advances ▼declines ●unchanged. First 15/30 Min and First 1 Hour are snapshots "
-        "at 09:30, 09:45 and 10:15 (price vs previous close, rebuilt from 15-min candles); Current Status is NSE's "
-        "live count." + note
+        "Each cell: index % change at 09:45, 10:15 and 10:45 (vs previous close) with ▲advances ▼declines ●unchanged "
+        "of its stocks at that moment, rebuilt from 15-min candles. Current Status uses NSE's live count and "
+        "index %." + note
     )
 
 
@@ -3200,7 +3323,11 @@ def fetch_opening_range_table():
         if high is None and label == "NIFTY":  # existing multi-source Nifty logic as fallback
             rng = get_nifty_915_945_range_status()
             high, low, candle_spot = rng["range_high"], rng["range_low"], rng["spot"] or None
-        spot = get_live_stock_quote(label).get("ltp", 0.0) or candle_spot
+        live = get_live_stock_quote(label).get("ltp", 0.0)
+        # The live quote feed can return a wrong instrument; trust candles if the two disagree by >5%.
+        if live and candle_spot and abs(live / candle_spot - 1) > 0.05:
+            live = 0.0
+        spot = live or candle_spot
         if high is None or low is None or not spot:
             rows.append({"index": label, "status": "UNAVAILABLE", "low": low, "high": high, "spot": spot})
             continue
@@ -3213,12 +3340,14 @@ def fetch_opening_range_table():
 def render_opening_range_table():
     st.markdown("#### 🎯 30-Min Opening Range (9:15 AM – 9:45 AM)")
     styles = {
-        "ABOVE": ("#16A34A", "#FFFFFF"), "IN-BETWEEN": ("#FACC15", "#422006"),
-        "BELOW": ("#DC2626", "#FFFFFF"), "FORMING": ("#FDE68A", "#78350F"),
+        "ABOVE": ("linear-gradient(180deg,#22A559,#15803D)", "#FFFFFF"),
+        "IN-BETWEEN": ("linear-gradient(180deg,#FDE047,#EAB308)", "#422006"),
+        "BELOW": ("linear-gradient(180deg,#EF4444,#B91C1C)", "#FFFFFF"),
+        "FORMING": ("linear-gradient(180deg,#FEF3C7,#FDE68A)", "#78350F"),
         "UNAVAILABLE": ("#E5E7EB", "#374151"),
     }
     head = "".join(
-        f'<th style="background:#1F2937;color:#FFFFFF;padding:8px;font-size:14px;">{h}</th>'
+        f'<th style="{TABLE_HEAD}">{h}</th>'
         for h in ["Index", "30-Min Opening Range (Low – High)", "Spot Price", "Status"]
     )
     body = ""
@@ -3236,15 +3365,17 @@ def render_opening_range_table():
             label = "⏳ RANGE FORMING"
         else:
             label = "Not available"
-        cell = "background:#FFFFFF;color:#111827;padding:8px;font-weight:800;font-size:15px;text-align:center;"
+        cell = ("background:#FFFFFF;color:#111827;padding:12px 8px;font-weight:900;font-size:19px;"
+                "text-align:center;border:1px solid #E2E8F0;border-radius:12px;")
         body += (
-            f'<tr><td style="{cell}text-align:left;">{r["index"]}</td><td style="{cell}">{rng}</td>'
-            f'<td style="{cell}">{spot}</td>'
-            f'<td style="background:{bg};color:{fg};padding:8px;font-weight:900;font-size:15px;text-align:center;">{label}</td></tr>'
+            f'<tr><td style="{cell}text-align:left;padding-left:14px;font-size:20px;">{r["index"]}</td>'
+            f'<td style="{cell}">{rng}</td><td style="{cell}">{spot}</td>'
+            f'<td style="background:{bg};color:{fg};padding:12px 8px;font-weight:900;font-size:19px;'
+            f'text-align:center;border-radius:12px;">{label}</td></tr>'
         )
     st.markdown(
-        '<table style="width:100%;table-layout:fixed;border-collapse:separate;border-spacing:4px;">'
-        f'<tr>{head}</tr>{body}</table>', unsafe_allow_html=True)
+        f'<div style="{TABLE_BOX}"><table style="width:100%;table-layout:fixed;border-collapse:separate;'
+        f'border-spacing:6px;"><tr>{head}</tr>{body}</table></div>', unsafe_allow_html=True)
 
 
 def render_auto_refresh_watchdog(every_sec):
@@ -3564,31 +3695,33 @@ def run_streamlit_ui():
                 render_opening_range_table()
 
                 # Top 7 Heavyweight Stocks
-                st.markdown(f"#### 🏢 The Top {8 if symbol == 'NIFTY' else 7} Heavyweight Stocks ({symbol})")
-                top7 = fetch_top7_heavyweights(symbol)
-                if top7 and symbol == "NIFTY":
-                    st.markdown(heatmap_html(top7, datetime.now(IST)), unsafe_allow_html=True)
+                st.markdown(f"#### 🏢 The Top 8 Heavyweight Stocks ({symbol})")
+                top8 = fetch_top7_heavyweights(symbol)
+                if top8:
+                    st.markdown(heatmap_html(top8, datetime.now(IST)), unsafe_allow_html=True)
                     st.caption(
-                        f"Nifty 50 weights: {top7[0]['weight_note']}. 30m and 15m figures are candle open-to-close. "
+                        f"{symbol} weights: {top8[0]['weight_note'] or 'n/a'}. 30m and 15m figures are candle open-to-close. "
                         "▲/▼ on 9 EMA and VWAP means price is above/below. * = candle still forming."
                     )
-                elif top7:
-                    cols7 = st.columns(len(top7))
-                    for idx, item in enumerate(top7):
-                        with cols7[idx]:
-                            label = item["name"]
-                            if item["weight"] is not None:
-                                label += f" ({item['weight']:.2f}%)"
-                            if item["ltp"] > 0:
-                                st.metric(
-                                    label=label,
-                                    value=f"₹{item['ltp']:,.2f}",
-                                    delta=f"{item['chg']:+.2f} ({item['chg_pct']:+.2f}%)",
-                                )
-                            else:
-                                st.metric(label=label, value="₹ --.--", delta="0.00%")
-                            st.markdown(indicator_dots_html(item["ltp"], item["levels"]), unsafe_allow_html=True)
-                    st.caption("Dots use 5-minute candles: green = above, red = below.")
+                else:
+                    st.info(f"Heavyweight data is not available for {symbol} right now.")
+
+                # Sectoral Position Table (%)
+                st.markdown("### 🏭 Sectoral Current Position (%)")
+                sector_df = fetch_sectoral_positions()
+                sector_df["Sector"] = sector_df["Sector"].map(lambda n: with_weight(n, SECTOR_WEIGHTS))
+                sector_df = pd.concat(
+                    [sector_df[["Sector"]], fetch_sector_intraday(), sector_df[["Change (%)"]]], axis=1
+                )
+                st.dataframe(
+                    style_sector_table(sector_df),
+                    column_config=get_sector_column_config(),
+                    width="stretch",
+                    hide_index=True,
+                    row_height=38,
+                    alt="Current intraday percentage change and directional status across major NSE sectoral indices",
+                )
+                st.caption("Bracketed figures: NIFTY 50 sector weight, factsheet of 30-Nov-2026. Opening windows are open-to-close of 15-minute candles from 09:15 (* = still forming); Day Change (%) is vs previous close.")
 
                 # Three Trending OI Tables (Current Week, Next Week, Current Month)
                 target_date = (
@@ -3643,23 +3776,6 @@ def run_streamlit_ui():
                             row_height=38,
                             alt=f"{heading} for {symbol} on {target_date}",
                         )
-
-                # Sectoral Position Table (%)
-                st.markdown("### 🏭 Sectoral Current Position (%)")
-                sector_df = fetch_sectoral_positions()
-                sector_df["Sector"] = sector_df["Sector"].map(lambda n: with_weight(n, SECTOR_WEIGHTS))
-                sector_df = pd.concat(
-                    [sector_df[["Sector"]], fetch_sector_intraday(), sector_df[["Change (%)"]]], axis=1
-                )
-                st.dataframe(
-                    style_sector_table(sector_df),
-                    column_config=get_sector_column_config(),
-                    width="stretch",
-                    hide_index=True,
-                    row_height=38,
-                    alt="Current intraday percentage change and directional status across major NSE sectoral indices",
-                )
-                st.caption("Bracketed figures: NIFTY 50 sector weight, factsheet of 30-Nov-2026. Opening windows are open-to-close of 15-minute candles from 09:15 (* = still forming); Day Change (%) is vs previous close.")
 
                 render_divergence_table()
 

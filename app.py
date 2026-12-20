@@ -2509,6 +2509,14 @@ INDEX_WEIGHTS = {
 }
 
 
+def sector_sort_key(name):
+    """Nifty Bank first, FinNifty second, then the rest by NIFTY 50 weight (largest first)."""
+    pinned = {"Nifty Bank": 0, "FinNifty": 1}
+    if name in pinned:
+        return (pinned[name], 0.0)
+    return (2, -SECTOR_WEIGHTS.get(name, 0.0))
+
+
 def with_weight(name, weights):
     weight = weights.get(name)
     return f"{name} ({weight:.2f}%)" if weight is not None else f"{name} (N/A)"
@@ -3856,10 +3864,13 @@ def run_streamlit_ui():
                 # Sectoral Position Table (%)
                 st.markdown("### 🏭 Sectoral Current Position (%)")
                 sector_df = fetch_sectoral_positions()
+                sector_keys = [sector_sort_key(n) for n in sector_df["Sector"]]
                 sector_df["Sector"] = sector_df["Sector"].map(lambda n: with_weight(n, SECTOR_WEIGHTS))
                 sector_df = pd.concat(
                     [sector_df[["Sector"]], fetch_sector_intraday(), sector_df[["Change (%)"]]], axis=1
                 )
+                # fetch_sector_intraday() follows SECTOR_SPECS order, so sort only after the columns are joined
+                sector_df = sector_df.iloc[sorted(range(len(sector_keys)), key=sector_keys.__getitem__)].reset_index(drop=True)
                 st.dataframe(
                     style_sector_table(sector_df),
                     column_config=get_sector_column_config(),
@@ -3869,7 +3880,7 @@ def run_streamlit_ui():
                     alt="Current intraday percentage change and directional status across major NSE sectoral indices",
                 )
                 snap.append("SECTORAL CURRENT POSITION (%) (Sector weight in NIFTY 50 in brackets)\n" + sector_df.to_string(index=False))
-                st.caption("Bracketed figures: NIFTY 50 sector weight, factsheet of 30-Nov-2026. Opening windows are open-to-close of 15-minute candles from 09:15 (* = still forming); Day Change (%) is vs previous close.")
+                st.caption("Bracketed figures: NIFTY 50 sector weight, factsheet of 30-Nov-2026. Nifty Bank and FinNifty are pinned to the top; the rest are sorted by weight. Opening windows are open-to-close of 15-minute candles from 09:15 (* = still forming); Day Change (%) is vs previous close.")
 
                 # Three Trending OI Tables (Current Week, Next Week, Current Month)
                 target_date = (

@@ -2092,6 +2092,8 @@ def get_sector_column_config():
         "First 30 Min": st.column_config.TextColumn("First 30 Min (%)", alignment="right"),
         "First 1 Hour": st.column_config.TextColumn("First 1 Hour (%)", alignment="right"),
         "Last 15 Min": st.column_config.TextColumn("Last 15 Min (%)", alignment="right"),
+        "Last 30 Min": st.column_config.TextColumn("Last 30 Min (%)", alignment="right"),
+        "Last 60 Min": st.column_config.TextColumn("Last 60 Min (%)", alignment="right"),
         "Change (%)": st.column_config.NumberColumn("Day Change (%)", format="%+.2f%%", alignment="right"),
         "Status": st.column_config.TextColumn("Status", alignment="center"),
     }
@@ -2128,7 +2130,7 @@ def style_sector_table(df_in):
         styler = _apply_styler_map(
             styler, lambda _: "font-weight: 700; color: #111827;", subset=["Sector"]
         )
-        return _apply_styler_map(styler, _color_pct, subset=["First 15 Min", "First 30 Min", "First 1 Hour", "Last 15 Min", "Change (%)", "Status"])
+        return _apply_styler_map(styler, _color_pct, subset=["First 15 Min", "First 30 Min", "First 1 Hour", "Last 15 Min", "Last 30 Min", "Last 60 Min", "Change (%)", "Status"])
     except Exception:
         return df_disp
 
@@ -2552,8 +2554,9 @@ def _to_15m(df):
 
 
 def heavyweight_metrics(df, now_ist):
-    """Opening 30-min candles, last completed 15-min candle, 9 EMA and VWAP."""
-    out = {"first30": None, "second30": None, "last15": None, "last15_at": "",
+    """Opening 30-min candles, last completed 30-min / 60-min windows, 9 EMA and VWAP."""
+    out = {"first30": None, "second30": None, "last30": None, "last30_at": "",
+           "last60": None, "last60_at": "",
            "ema9": None, "vwap": None, "close": None, "forming": set()}
     df = _to_15m(df)
     if df.empty:
@@ -2569,11 +2572,8 @@ def heavyweight_metrics(df, now_ist):
             if session == now_ist.date() and now_ist.time() < end:
                 out["forming"].add(key)
 
-    done = df[df.index + pd.Timedelta(minutes=15) <= now_ist]
-    if not done.empty:
-        bar = done.iloc[-1]
-        out["last15"] = (bar["close"] / bar["open"] - 1) * 100
-        out["last15_at"] = done.index[-1].strftime("%H:%M")
+    out["last30"], out["last30_at"] = last_window_change(day, now_ist, 2)
+    out["last60"], out["last60_at"] = last_window_change(day, now_ist, 4)
 
     out["close"] = float(df["close"].iloc[-1])
     out["ema9"] = float(df["close"].ewm(span=9, adjust=False).mean().iloc[-1])
@@ -2582,6 +2582,22 @@ def heavyweight_metrics(df, now_ist):
         typical = (day["high"] + day["low"] + day["close"]) / 3
         out["vwap"] = float((typical * day["volume"]).sum() / volume)
     return out
+
+
+def last_window_change(day, now_ist, n_bars):
+    """% change (open of first to close of last) over the last `n_bars` completed 15-min candles of the
+    session in `day`. Returns (pct, window_end 'HH:MM') or (None, '') until that many candles are complete."""
+    if day is None or day.empty:
+        return None, ""
+    done = day[day.index + pd.Timedelta(minutes=15) <= now_ist]
+    if len(done) < n_bars:
+        return None, ""
+    win = done.iloc[-n_bars:]
+    open_px = float(win["open"].iloc[0])
+    if not open_px:
+        return None, ""
+    end = (win.index[-1] + pd.Timedelta(minutes=15)).strftime("%H:%M")
+    return (float(win["close"].iloc[-1]) / open_px - 1) * 100, end
 
 
 def _arrow_pct(value, forming=False):
@@ -2599,7 +2615,8 @@ def _arrow_level(price, level):
 
 def sector_intraday(spec, now_ist):
     """First 15m / 30m / 1h and last completed 15m candle change (%) for a sector index."""
-    empty = {"First 15 Min": "--", "First 30 Min": "--", "First 1 Hour": "--", "Last 15 Min": "--"}
+    empty = {"First 15 Min": "--", "First 30 Min": "--", "First 1 Hour": "--", "Last 15 Min": "--",
+             "Last 30 Min": "--", "Last 60 Min": "--"}
     df = pd.DataFrame()
     for ticker in spec["yf_tickers"]:
         df = _to_15m(fetch_candles(ticker, "15m", "5d"))
@@ -2623,6 +2640,9 @@ def sector_intraday(spec, now_ist):
     out["Last 15 Min"] = (
         _arrow_pct((done["close"].iloc[-1] / done["open"].iloc[-1] - 1) * 100) if not done.empty else "--"
     )
+    for label, n_bars in (("Last 30 Min", 2), ("Last 60 Min", 4)):
+        pct, _ = last_window_change(day, now_ist, n_bars)
+        out[label] = _arrow_pct(pct) if pct is not None else "--"
     return out
 
 
@@ -2647,7 +2667,8 @@ def heatmap_html(items, now_ist):
         rows = [
             ("First 30m", _arrow_pct(m["first30"], "first30" in m["forming"])),
             ("Second 30m", _arrow_pct(m["second30"], "second30" in m["forming"])),
-            (f"Last 15m ({m['last15_at'] or '--'})", _arrow_pct(m["last15"])),
+            (f"Last 30m (to {m['last30_at'] or '--'})", _arrow_pct(m["last30"])),
+            (f"Last 60m (to {m['last60_at'] or '--'})", _arrow_pct(m["last60"])),
             ("9 EMA (15m)", _arrow_level(ltp, m["ema9"])),
             ("VWAP (15m)", _arrow_level(ltp, m["vwap"])),
         ]
@@ -3122,7 +3143,10 @@ def render_fno_scorecards():
 
 # Index A/D history and 30-minute opening range table
 YF_ALIAS = {"TATAMOTORS": "TMPV"}  # Tata Motors demerger: passenger-vehicle entity
-AD_WINDOWS = (("First 30 Min", dtime(9, 45)), ("First 60 Min", dtime(10, 15)), ("First 90 Min", dtime(10, 45)))
+AD_WINDOWS = (("First 15 Min", dtime(9, 30)), ("First 30 Min", dtime(9, 45)),
+              ("First 60 Min", dtime(10, 15)), ("First 90 Min", dtime(10, 45)))
+AD_LAST_HOUR = "Last 1 Hour"  # rolling: the most recent 4 completed 15-min candles
+AD_COLUMNS = [label for label, _ in AD_WINDOWS] + [AD_LAST_HOUR]
 AD_ORDER = ["NIFTY 50", "BANKNIFTY", "MIDCPNIFTY", "FINNIFTY"]
 AD_INDEX_YF = {
     "NIFTY 50": ["^NSEI"], "BANKNIFTY": ["^NSEBANK"],
@@ -3178,6 +3202,7 @@ def fetch_ad_history():
         for label, end in AD_WINDOWS:
             close = _window_close(day, session, end, now_ist)
             out[label] = None if close is None else close - prev_close
+        out[AD_LAST_HOUR] = last_window_change(day, now_ist, 4)[0]
         return code, out
 
     def _index(idx):
@@ -3189,6 +3214,7 @@ def fetch_ad_history():
                 for label, end in AD_WINDOWS:
                     close = _window_close(day, session, end, now_ist)
                     out[label] = None if close is None else (close / prev_close - 1) * 100
+                out[AD_LAST_HOUR] = last_window_change(day, now_ist, 4)[0]
                 out["live"] = (last / prev_close - 1) * 100
                 return idx, out, session
         return idx, {}, None
@@ -3199,7 +3225,7 @@ def fetch_ad_history():
     data = {}
     for idx, spec in ADV_DEC_INDEX_MAP.items():
         data[idx] = {}
-        for label, _ in AD_WINDOWS:
+        for label in AD_COLUMNS:
             changes = [stock_snaps[c][label] for c in spec["constituents"]
                        if stock_snaps.get(c) and stock_snaps[c][label] is not None]
             data[idx][label] = {
@@ -3267,7 +3293,7 @@ def render_ad_table(ad_list):
     current = {row["index"]: row for row in ad_list}
     head = "".join(
         f'<th style="{TABLE_HEAD}">{h}</th>'
-        for h in ["Index", "First 30 Min", "First 60 Min", "First 90 Min", "Current Status"]
+        for h in ["Index"] + AD_COLUMNS + ["Current Status"]
     )
     body = ""
     for idx in AD_ORDER:
@@ -3280,7 +3306,7 @@ def render_ad_table(ad_list):
         cells = "".join(
             _ad_cell(hist["data"].get(idx, {}).get(label, {}).get("counts"),
                      hist["data"].get(idx, {}).get(label, {}).get("pct"))
-            for label, _ in AD_WINDOWS
+            for label in AD_COLUMNS
         )
         weight = INDEX_WEIGHTS.get(idx)
         weight_html = ""
@@ -3301,9 +3327,10 @@ def render_ad_table(ad_list):
     if hist["session"] and hist["session"] != datetime.now(IST).date():
         note = f" History shown is for the last session ({hist['session'].strftime('%d-%b-%Y')})."
     st.caption(
-        "Each cell: index % change at 09:45, 10:15 and 10:45 (vs previous close) with ▲advances ▼declines ●unchanged "
-        "of its stocks at that moment, rebuilt from 15-min candles. Current Status uses NSE's live count and "
-        "index %." + note
+        "Each cell: index % change at 09:30, 09:45, 10:15 and 10:45 (vs previous close) with ▲advances ▼declines "
+        "●unchanged of its stocks at that moment, rebuilt from 15-min candles. Last 1 Hour is the move over the most "
+        "recent 4 completed 15-min candles (open of the first to close of the last), with advances/declines measured "
+        "over the same hour. Current Status uses NSE's live count and index %." + note
     )
 
 
@@ -3313,18 +3340,31 @@ OR_INDICES = [
 ]
 
 
+def _orb_status(spot, high, low, forming):
+    if high is None or low is None or not spot:
+        return "UNAVAILABLE"
+    if forming:
+        return "FORMING"
+    return "ABOVE" if spot > high else "BELOW" if spot < low else "IN-BETWEEN"
+
+
 @st.cache_data(ttl=30, show_spinner=False)
 def fetch_opening_range_table():
     now_ist = datetime.now(IST)
+    trading_day = now_ist.weekday() < 5 and now_ist.strftime("%Y-%m-%d") not in NSE_HOLIDAYS
     rows = []
     for label, tickers in OR_INDICES:
-        high = low = candle_spot = None
+        high = low = high60 = low60 = candle_spot = None
         for ticker in tickers:
             df = _to_15m(fetch_candles.__wrapped__(ticker, "15m", "5d"))
             if df.empty:
                 continue
             session = df.index[-1].date()
-            part = df[(df.index.date == session) & (df.index.time >= dtime(9, 15)) & (df.index.time < dtime(9, 45))]
+            sess = df[(df.index.date == session) & (df.index.time >= dtime(9, 15))]
+            part = sess[sess.index.time < dtime(9, 45)]
+            part60 = sess[sess.index.time < dtime(10, 15)]
+            if not part60.empty:
+                high60, low60 = float(part60["high"].max()), float(part60["low"].min())
             if not part.empty:
                 high, low, candle_spot = float(part["high"].max()), float(part["low"].min()), float(df["close"].iloc[-1])
                 break
@@ -3336,17 +3376,30 @@ def fetch_opening_range_table():
         if live and candle_spot and abs(live / candle_spot - 1) > 0.05:
             live = 0.0
         spot = live or candle_spot
-        if high is None or low is None or not spot:
-            rows.append({"index": label, "status": "UNAVAILABLE", "low": low, "high": high, "spot": spot})
-            continue
-        forming = now_ist.time() < dtime(9, 45) and now_ist.weekday() < 5 and now_ist.strftime("%Y-%m-%d") not in NSE_HOLIDAYS
-        status = "FORMING" if forming else ("ABOVE" if spot > high else "BELOW" if spot < low else "IN-BETWEEN")
-        rows.append({"index": label, "status": status, "low": low, "high": high, "spot": float(spot)})
+        forming30 = trading_day and now_ist.time() < dtime(9, 45)
+        forming60 = trading_day and now_ist.time() < dtime(10, 15)
+        rows.append({
+            "index": label, "spot": float(spot) if spot else spot,
+            "low": low, "high": high, "status": _orb_status(spot, high, low, forming30),
+            "low60": low60, "high60": high60, "status60": _orb_status(spot, high60, low60, forming60),
+        })
     return rows
 
 
+def _orb_label(status, spot, high, low):
+    if status == "ABOVE":
+        return f"▲ ABOVE (+{spot - high:,.2f} pts)"
+    if status == "BELOW":
+        return f"▼ BELOW (-{low - spot:,.2f} pts)"
+    if status == "IN-BETWEEN":
+        return "● IN-BETWEEN"
+    if status == "FORMING":
+        return "⏳ RANGE FORMING"
+    return "Not available"
+
+
 def render_opening_range_table():
-    st.markdown("#### 🎯 30-Min Opening Range (9:15 AM – 9:45 AM)")
+    st.markdown("#### 🎯 Opening Range")
     styles = {
         "ABOVE": ("linear-gradient(180deg,#22A559,#15803D)", "#FFFFFF"),
         "IN-BETWEEN": ("linear-gradient(180deg,#FDE047,#EAB308)", "#422006"),
@@ -3356,34 +3409,34 @@ def render_opening_range_table():
     }
     head = "".join(
         f'<th style="{TABLE_HEAD}">{h}</th>'
-        for h in ["Index", "30-Min Opening Range (Low – High)", "Spot Price", "Status"]
+        for h in ["Index", "Spot Price", "30-Min Opening Range (Low – High)", "30-Min ORB Status",
+                  "60-Min Opening Range (Low – High)", "60-Min ORB Status"]
     )
+    cell = ("background:#FFFFFF;color:#111827;padding:12px 8px;font-weight:900;font-size:19px;"
+            "text-align:center;border:1px solid #E2E8F0;border-radius:12px;")
+
+    def _range(lo, hi):
+        return f"{lo:,.2f} – {hi:,.2f}" if lo is not None and hi is not None else "--"
+
+    def _status_cell(status, spot, hi, lo):
+        bg, fg = styles[status]
+        return (f'<td style="background:{bg};color:{fg};padding:12px 8px;font-weight:900;font-size:19px;'
+                f'text-align:center;border-radius:12px;">{_orb_label(status, spot, hi, lo)}</td>')
+
     body = ""
     for r in fetch_opening_range_table():
-        bg, fg = styles[r["status"]]
-        rng = f"{r['low']:,.2f} – {r['high']:,.2f}" if r["low"] is not None and r["high"] is not None else "--"
         spot = f"{r['spot']:,.2f}" if r["spot"] else "--"
-        if r["status"] == "ABOVE":
-            label = f"▲ ABOVE (+{r['spot'] - r['high']:,.2f} pts)"
-        elif r["status"] == "BELOW":
-            label = f"▼ BELOW (-{r['low'] - r['spot']:,.2f} pts)"
-        elif r["status"] == "IN-BETWEEN":
-            label = "● IN-BETWEEN"
-        elif r["status"] == "FORMING":
-            label = "⏳ RANGE FORMING"
-        else:
-            label = "Not available"
-        cell = ("background:#FFFFFF;color:#111827;padding:12px 8px;font-weight:900;font-size:19px;"
-                "text-align:center;border:1px solid #E2E8F0;border-radius:12px;")
         body += (
             f'<tr><td style="{cell}text-align:left;padding-left:14px;font-size:20px;">{r["index"]}</td>'
-            f'<td style="{cell}">{rng}</td><td style="{cell}">{spot}</td>'
-            f'<td style="background:{bg};color:{fg};padding:12px 8px;font-weight:900;font-size:19px;'
-            f'text-align:center;border-radius:12px;">{label}</td></tr>'
+            f'<td style="{cell}">{spot}</td><td style="{cell}">{_range(r["low"], r["high"])}</td>'
+            f'{_status_cell(r["status"], r["spot"], r["high"], r["low"])}'
+            f'<td style="{cell}">{_range(r["low60"], r["high60"])}</td>'
+            f'{_status_cell(r["status60"], r["spot"], r["high60"], r["low60"])}</tr>'
         )
     st.markdown(
         f'<div style="{TABLE_BOX}"><table style="width:100%;table-layout:fixed;border-collapse:separate;'
         f'border-spacing:6px;"><tr>{head}</tr>{body}</table></div>', unsafe_allow_html=True)
+    st.caption("30-Min range = 09:15–09:45 candles, 60-Min range = 09:15–10:15 candles. ORB status compares the live spot price with each range.")
 
 
 def render_auto_refresh_watchdog(every_sec):
@@ -3428,7 +3481,7 @@ def snapshot_ad_text(ad_list):
     lines = ["INDEX ADVANCE / DECLINE (index % vs previous close; A=advances D=declines U=unchanged)"]
     for idx in AD_ORDER:
         parts = []
-        for label, _ in AD_WINDOWS:
+        for label in AD_COLUMNS:
             d = hist["data"].get(idx, {}).get(label, {})
             c = d.get("counts")
             parts.append(f"{label}: {_fmt_pct(d.get('pct'))} " + (f"(A{c[0]} D{c[1]} U{c[2]})" if c else "(pending)"))
@@ -3441,16 +3494,25 @@ def snapshot_ad_text(ad_list):
 
 
 def snapshot_opening_range_text():
-    lines = ["30-MIN OPENING RANGE (09:15-09:45)"]
+    lines = ["OPENING RANGE (30-min = 09:15-09:45, 60-min = 09:15-10:15)"]
+
+    def _rng(lo, hi):
+        return f"{lo:,.2f} - {hi:,.2f}" if lo is not None and hi is not None else "n/a"
+
+    def _extra(status, spot, hi, lo):
+        if status == "ABOVE":
+            return f" (+{spot - hi:,.2f} pts)"
+        if status == "BELOW":
+            return f" (-{lo - spot:,.2f} pts)"
+        return ""
+
     for r in fetch_opening_range_table():
-        rng = f"{r['low']:,.2f} - {r['high']:,.2f}" if r["low"] is not None and r["high"] is not None else "n/a"
         spot = f"{r['spot']:,.2f}" if r["spot"] else "n/a"
-        extra = ""
-        if r["status"] == "ABOVE":
-            extra = f" (+{r['spot'] - r['high']:,.2f} pts)"
-        elif r["status"] == "BELOW":
-            extra = f" (-{r['low'] - r['spot']:,.2f} pts)"
-        lines.append(f"- {r['index']}: range {rng} | spot {spot} | {r['status']}{extra}")
+        lines.append(
+            f"- {r['index']}: spot {spot} | 30-Min range {_rng(r['low'], r['high'])} | 30-Min ORB "
+            f"{r['status']}{_extra(r['status'], r['spot'], r['high'], r['low'])} | 60-Min range "
+            f"{_rng(r['low60'], r['high60'])} | 60-Min ORB "
+            f"{r['status60']}{_extra(r['status60'], r['spot'], r['high60'], r['low60'])}")
     return "\n".join(lines)
 
 
@@ -3468,7 +3530,8 @@ def snapshot_heavyweights_text(symbol, items):
 
         lines.append(
             f"- {item['name']}{weight}: LTP {ltp:,.2f} ({item['chg_pct']:+.2f}%) | first 30m {_fmt_pct(m['first30'])} | "
-            f"second 30m {_fmt_pct(m['second30'])} | last 15m ({m['last15_at'] or '--'}) {_fmt_pct(m['last15'])} | "
+            f"second 30m {_fmt_pct(m['second30'])} | last 30m (to {m['last30_at'] or '--'}) {_fmt_pct(m['last30'])} | "
+            f"last 60m (to {m['last60_at'] or '--'}) {_fmt_pct(m['last60'])} | "
             f"9EMA(15m) {level(m['ema9'])} | VWAP(15m) {level(m['vwap'])}")
     return "\n".join(lines)
 
@@ -3512,12 +3575,12 @@ def snapshot_vix_text():
     return text
 
 
-def render_copy_snapshot(slot, symbol, data_mode, sections):
+def render_copy_snapshot(slot, symbol, data_mode, sections, header=None):
     """Fill `slot` with a button that copies the whole page's data as plain text."""
     from html import escape
     now_ist = datetime.now(IST)
     text = "\n\n".join(
-        [f"MARKET SNAPSHOT | selected index: {symbol} | {data_mode} | {now_ist.strftime('%d-%b-%Y %H:%M:%S')} IST",
+        [header or f"MARKET SNAPSHOT | selected index: {symbol} | {data_mode} | {now_ist.strftime('%d-%b-%Y %H:%M:%S')} IST",
          snapshot_vix_text()] + [sec for sec in sections if sec]
     )
     button = (
@@ -3802,8 +3865,8 @@ def run_streamlit_ui():
 
     # Top Title & Page Tabs
     st.title("NSE & MCX Options Trending OI Analytics", icon=":material/analytics:", anchor=False)
-    tab_nse, tab_mcx = st.tabs(
-        ["📈 NSE Index Trending OI", "🪙 MCX Commodities Option Chain (Hourly)"],
+    tab_nse, tab_stocks, tab_mcx = st.tabs(
+        ["📈 Index Dashboard", "📊 Stocks", "🪙 MCX Commodities Option Chain (Hourly)"],
         on_change="rerun",
         key="main_tabs",
     )
@@ -3855,7 +3918,7 @@ def run_streamlit_ui():
                     st.markdown(heatmap_html(top8, datetime.now(IST)), unsafe_allow_html=True)
                     snap.append(snapshot_heavyweights_text(symbol, top8))
                     st.caption(
-                        f"{symbol} weights: {top8[0]['weight_note'] or 'n/a'}. 30m and 15m figures are candle open-to-close. "
+                        f"{symbol} weights: {top8[0]['weight_note'] or 'n/a'}. First/second 30m and last 30m / 60m figures are candle open-to-close (last 30m / 60m = the most recent completed 2 / 4 candles). "
                         "▲/▼ on 9 EMA and VWAP means price is above/below. * = candle still forming."
                     )
                 else:
@@ -3938,11 +4001,6 @@ def run_streamlit_ui():
                             alt=f"{heading} for {symbol} on {target_date}",
                         )
 
-                render_divergence_table()
-                snap.append(snapshot_divergence_text())
-
-                render_fno_scorecards()
-                snap.append(snapshot_scorecard_text())
                 render_copy_snapshot(copy_slot, symbol, data_mode, snap)
 
                 with COLLECTOR_STATE_LOCK:
@@ -3963,6 +4021,33 @@ def run_streamlit_ui():
                 _auto_refresh_fragment()
             else:
                 _render_live_panels()
+                render_auto_refresh_watchdog(None)
+
+    if tab_stocks.open:
+        with tab_stocks:
+            def _render_stock_panels():
+                stock_copy_slot = st.empty()
+                stock_snap = []
+                render_divergence_table()
+                stock_snap.append(snapshot_divergence_text())
+
+                render_fno_scorecards()
+                stock_snap.append(snapshot_scorecard_text())
+                render_copy_snapshot(
+                    stock_copy_slot, "", "", stock_snap,
+                    header=f"STOCKS SNAPSHOT | {datetime.now(IST).strftime('%d-%b-%Y %H:%M:%S')} IST",
+                )
+
+            stocks_refresh_sec = st.session_state.get("ui_refresh_choice", 30)
+            if hasattr(st, "fragment"):
+                @st.fragment(run_every=stocks_refresh_sec)
+                def _stocks_auto_refresh_fragment():
+                    _render_stock_panels()
+                    render_auto_refresh_watchdog(stocks_refresh_sec)
+
+                _stocks_auto_refresh_fragment()
+            else:
+                _render_stock_panels()
                 render_auto_refresh_watchdog(None)
 
     if tab_mcx.open:

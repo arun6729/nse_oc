@@ -3287,6 +3287,54 @@ def _ad_cell(counts, pct, bias=None):
     )
 
 
+def fetch_vix_ad_row():
+    """India VIX level and % change vs previous close for each A/D table column."""
+    now_ist = datetime.now(IST)
+    out = {label: (None, None) for label in AD_COLUMNS + ["live"]}
+    df = _to_15m(fetch_candles("^INDIAVIX", "15m", "5d"))
+    if not df.empty:
+        session = df.index[-1].date()
+        day = df[df.index.date == session]
+        prev = df[df.index.date < session]
+        if not prev.empty:
+            prev_close = float(prev["close"].iloc[-1])
+            for label, end in AD_WINDOWS:
+                close = _window_close(day, session, end, now_ist)
+                if close is not None:
+                    out[label] = (float(close), (close / prev_close - 1) * 100)
+            # Last 1 Hour: move over the latest 4 completed candles, level at the end of them
+            pct = last_window_change(day, now_ist, 4)[0]
+            if pct is not None:
+                done = day[day.index + pd.Timedelta(minutes=15) <= now_ist]
+                out[AD_LAST_HOUR] = (float(done["close"].iloc[-1]), pct)
+            last = float(df["close"].iloc[-1])
+            out["live"] = (last, (last / prev_close - 1) * 100)
+    hit = _fetch_nse_all_indices().get("INDIA VIX")
+    if hit:
+        try:
+            out["live"] = (float(hit["last"]), float(hit["percentChange"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+    return out
+
+
+def _vix_cell(value):
+    level, pct = value
+    if level is None:
+        return _ad_cell(None, None)
+    # Colours are inverted: a rising VIX is bearish for the market
+    colour, bg, border = (
+        ("#B91C1C", "#FEE2E2", "#FCA5A5") if pct > 0 else
+        ("#15803D", "#DCFCE7", "#86EFAC") if pct < 0 else
+        ("#4B5563", "#F3F4F6", "#D1D5DB"))
+    arrow = "▲" if pct > 0 else ("▼" if pct < 0 else "●")
+    return (
+        f'<td style="background:{bg};border:1px solid {border};border-radius:14px;text-align:center;padding:10px 6px;">'
+        f'<div style="font-size:28px;font-weight:900;line-height:1.15;color:{colour};">{arrow} {pct:+.2f}%</div>'
+        f'<div style="font-size:18px;font-weight:900;margin-top:4px;color:#111827;">{level:,.2f}</div></td>'
+    )
+
+
 def render_ad_table(ad_list):
     hist = fetch_ad_history()
     live_pct = {**{k: v for k, v in hist["live_pct"].items() if v is not None}, **fetch_index_pct_map()}
@@ -3320,6 +3368,13 @@ def render_ad_table(ad_list):
             f'<div><div style="font-size:21px;font-weight:900;color:#111827;line-height:1.15;">{idx}</div>{weight_html}</div></div></td>'
             f'{cells}{_ad_cell(cur_counts, live_pct.get(idx), bias)}</tr>'
         )
+    vix = fetch_vix_ad_row()
+    body += (
+        '<tr><td style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;padding:10px 12px;">'
+        '<div style="display:flex;align-items:center;gap:10px;"><span style="font-size:28px;">⚡</span>'
+        '<div style="font-size:21px;font-weight:900;color:#111827;">INDIA VIX</div></div></td>'
+        + "".join(_vix_cell(vix[label]) for label in AD_COLUMNS + ["live"]) + '</tr>'
+    )
     st.markdown(
         f'<div style="{TABLE_BOX}"><table style="width:100%;table-layout:fixed;border-collapse:separate;'
         f'border-spacing:6px;"><tr>{head}</tr>{body}</table></div>', unsafe_allow_html=True)
@@ -3330,7 +3385,8 @@ def render_ad_table(ad_list):
         "Each cell: index % change at 09:30, 09:45, 10:15 and 10:45 (vs previous close) with ▲advances ▼declines "
         "●unchanged of its stocks at that moment, rebuilt from 15-min candles. Last 1 Hour is the move over the most "
         "recent 4 completed 15-min candles (open of the first to close of the last), with advances/declines measured "
-        "over the same hour. Current Status uses NSE's live count and index %." + note
+        "over the same hour. Current Status uses NSE's live count and index %. INDIA VIX shows its % change and level; "
+        "red means VIX is up, green means it is down." + note
     )
 
 
@@ -3490,6 +3546,11 @@ def snapshot_ad_text(ad_list):
             bias = "Bullish" if cur["advances"] > cur["declines"] else ("Bearish" if cur["advances"] < cur["declines"] else "Neutral")
             parts.append(f"Current: {_fmt_pct(live.get(idx))} (A{cur['advances']} D{cur['declines']} U{cur['unchanged']}) {bias}")
         lines.append(f"- {idx}: " + " | ".join(parts))
+    vix = fetch_vix_ad_row()
+    lines.append("- INDIA VIX: " + " | ".join(
+        f"{'Current' if label == 'live' else label}: {_fmt_pct(vix[label][1])}"
+        + (f" ({vix[label][0]:,.2f})" if vix[label][0] is not None else "")
+        for label in AD_COLUMNS + ["live"]))
     return "\n".join(lines)
 
 
@@ -3983,12 +4044,29 @@ def run_streamlit_ui():
                                 insert_to_supabase(symbol, rec)
 
                 oi_col_cfg = get_trending_oi_column_config()
+                oi_records = {
+                    exp_type: _load_records_for_view(symbol, target_date, exp_type, db_source)
+                    for exp_type, _, _ in EXPIRY_TYPES
+                }
+                latest_expiry = {
+                    exp_type: max((str(r.get("expiry_date") or "") for r in rows), default="")
+                    for exp_type, rows in oi_records.items()
+                }
+                same_expiry = latest_expiry["next_week"]
+                if same_expiry in ("", "Latest") or same_expiry != latest_expiry["current_month"]:
+                    same_expiry = None
+
                 for exp_type, _, heading in EXPIRY_TYPES:
-                    recs = _load_records_for_view(symbol, target_date, exp_type, db_source)
+                    recs = oi_records[exp_type]
                     df_oi = build_trending_oi_df(recs, timeframe)
                     if not df_oi.empty:
                         snap.append(f"{heading} ({symbol}, {target_date}, {timeframe})\n" + df_oi.to_string(index=False))
                     st.markdown(f"### {heading}")
+                    if same_expiry and exp_type in ("next_week", "current_month"):
+                        note = (f"Next Week and Current Month expiries are the same ({same_expiry}), "
+                                "so both tables show the same contract.")
+                        st.warning(note, icon="ℹ️")
+                        snap.append(f"NOTE: {note}")
                     if df_oi.empty:
                         st.info(f"No records available yet for {exp_type.replace('_', ' ')} ({symbol} on {target_date}).")
                     else:

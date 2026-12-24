@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, time as dtime
+from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -2555,7 +2555,7 @@ def _to_15m(df):
 
 def heavyweight_metrics(df, now_ist):
     """Opening 30-min candles, last completed 30-min / 60-min windows, 9 EMA and VWAP."""
-    out = {"first30": None, "second30": None, "last30": None, "last30_at": "",
+    out = {"first30": None, "last15": None, "last15_at": "", "last30": None, "last30_at": "",
            "last60": None, "last60_at": "",
            "ema9": None, "vwap": None, "close": None, "forming": set()}
     df = _to_15m(df)
@@ -2564,14 +2564,14 @@ def heavyweight_metrics(df, now_ist):
     session = df.index[-1].date()
     day = df[df.index.date == session]
 
-    for key, start, end in (("first30", dtime(9, 15), dtime(9, 45)),
-                            ("second30", dtime(9, 45), dtime(10, 15))):
+    for key, start, end in (("first30", dtime(9, 15), dtime(9, 45)),):
         part = day[(day.index.time >= start) & (day.index.time < end)]
         if not part.empty:
             out[key] = (part["close"].iloc[-1] / part["open"].iloc[0] - 1) * 100
             if session == now_ist.date() and now_ist.time() < end:
                 out["forming"].add(key)
 
+    out["last15"], out["last15_at"] = last_window_change(day, now_ist, 1)
     out["last30"], out["last30_at"] = last_window_change(day, now_ist, 2)
     out["last60"], out["last60_at"] = last_window_change(day, now_ist, 4)
 
@@ -2666,7 +2666,7 @@ def heatmap_html(items, now_ist):
         title = item["name"] + (f" ({item['weight']:.2f}%)" if item["weight"] is not None else "")
         rows = [
             ("First 30m", _arrow_pct(m["first30"], "first30" in m["forming"])),
-            ("Second 30m", _arrow_pct(m["second30"], "second30" in m["forming"])),
+            (f"Last 15min (to {m['last15_at'] or '--'})", _arrow_pct(m["last15"])),
             (f"Last 30m (to {m['last30_at'] or '--'})", _arrow_pct(m["last30"])),
             (f"Last 60m (to {m['last60_at'] or '--'})", _arrow_pct(m["last60"])),
             ("9 EMA (15m)", _arrow_level(ltp, m["ema9"])),
@@ -2739,7 +2739,6 @@ def render_vix_line():
     with VIX_LOCK:
         state = dict(VIX_STATE)
     if state["ltp"] is None:
-        st.caption("India VIX: waiting for first reading...")
         return
     alerts = state["alerts"]
     if alerts:
@@ -3145,8 +3144,9 @@ def render_fno_scorecards():
 YF_ALIAS = {"TATAMOTORS": "TMPV"}  # Tata Motors demerger: passenger-vehicle entity
 AD_WINDOWS = (("First 15 Min", dtime(9, 30)), ("First 30 Min", dtime(9, 45)),
               ("First 60 Min", dtime(10, 15)), ("First 90 Min", dtime(10, 45)))
-AD_LAST_HOUR = "Last 1 Hour"  # rolling: the most recent 4 completed 15-min candles
-AD_COLUMNS = [label for label, _ in AD_WINDOWS] + [AD_LAST_HOUR]
+# rolling windows: the most recent N completed 15-min candles
+AD_LAST_WINDOWS = (("Last 60 Min", 4), ("Last 30 Min", 2), ("Last 15 Min", 1))
+AD_COLUMNS = [label for label, _ in AD_WINDOWS + AD_LAST_WINDOWS]
 AD_ORDER = ["NIFTY 50", "BANKNIFTY", "MIDCPNIFTY", "FINNIFTY"]
 AD_INDEX_YF = {
     "NIFTY 50": ["^NSEI"], "BANKNIFTY": ["^NSEBANK"],
@@ -3202,7 +3202,8 @@ def fetch_ad_history():
         for label, end in AD_WINDOWS:
             close = _window_close(day, session, end, now_ist)
             out[label] = None if close is None else close - prev_close
-        out[AD_LAST_HOUR] = last_window_change(day, now_ist, 4)[0]
+        for label, n_bars in AD_LAST_WINDOWS:
+            out[label] = last_window_change(day, now_ist, n_bars)[0]
         return code, out
 
     def _index(idx):
@@ -3214,7 +3215,8 @@ def fetch_ad_history():
                 for label, end in AD_WINDOWS:
                     close = _window_close(day, session, end, now_ist)
                     out[label] = None if close is None else (close / prev_close - 1) * 100
-                out[AD_LAST_HOUR] = last_window_change(day, now_ist, 4)[0]
+                for label, n_bars in AD_LAST_WINDOWS:
+                    out[label] = last_window_change(day, now_ist, n_bars)[0]
                 out["live"] = (last / prev_close - 1) * 100
                 return idx, out, session
         return idx, {}, None
@@ -3253,10 +3255,10 @@ def fetch_index_pct_map():
     return out
 
 
-def _ad_cell(counts, pct, bias=None):
+def _ad_cell(counts, pct, bias=None, pcr=None):
     if counts is None and pct is None:
         return ('<td style="background:#F3F4F6;color:#6B7280;text-align:center;padding:16px 8px;'
-                'font-size:22px;font-weight:900;border-radius:14px;border:1px solid #E5E7EB;">⏳ --</td>')
+                'font-size:18px;font-weight:900;border-radius:14px;border:1px solid #E5E7EB;">⏳ --</td>')
     if pct is None:
         pct_html, tone = '<span style="color:#6B7280;">--</span>', 0
     else:
@@ -3271,19 +3273,24 @@ def _ad_cell(counts, pct, bias=None):
     if counts:
         adv, dec, unch = counts
         count_html = (
-            '<div style="font-size:18px;font-weight:900;margin-top:4px;">'
-            f'<span style="color:#15803D;">▲{adv}</span>&nbsp;&nbsp;'
-            f'<span style="color:#B91C1C;">▼{dec}</span>&nbsp;&nbsp;'
+            '<div style="font-size:13px;font-weight:900;margin-top:4px;">'
+            f'<span style="color:#15803D;">▲{adv}</span> '
+            f'<span style="color:#B91C1C;">▼{dec}</span> '
             f'<span style="color:#4B5563;">●{unch}</span></div>')
+    if pcr is not None:
+        value = pcr[0]
+        tone_col = "#4B5563" if value is None or value == 1 else ("#15803D" if value > 1 else "#B91C1C")
+        count_html += (f'<div style="font-size:13px;font-weight:900;margin-top:4px;color:{tone_col};">'
+                       f'{_pcr_text(pcr)}</div>')
     pill = ""
     if bias:
         pbg = {"Bullish": "#15803D", "Bearish": "#B91C1C"}.get(bias, "#6B7280")
         sym = {"Bullish": "▲", "Bearish": "▼"}.get(bias, "●")
-        pill = (f'<div style="margin-top:6px;"><span style="background:{pbg};color:#FFFFFF;padding:3px 14px;'
-                f'border-radius:8px;font-size:15px;font-weight:900;">{sym} {bias}</span></div>')
+        pill = (f'<div style="margin-top:6px;"><span style="background:{pbg};color:#FFFFFF;padding:3px 6px;'
+                f'border-radius:8px;font-size:13px;font-weight:900;">{sym} {bias}</span></div>')
     return (
-        f'<td style="background:{bg};border:1px solid {border};border-radius:14px;text-align:center;padding:10px 6px;">'
-        f'<div style="font-size:28px;font-weight:900;line-height:1.15;">{pct_html}</div>{count_html}{pill}</td>'
+        f'<td style="background:{bg};border:1px solid {border};border-radius:14px;text-align:center;padding:8px 2px;">'
+        f'<div style="font-size:20px;font-weight:900;line-height:1.15;">{pct_html}</div>{count_html}{pill}</td>'
     )
 
 
@@ -3302,11 +3309,11 @@ def fetch_vix_ad_row():
                 close = _window_close(day, session, end, now_ist)
                 if close is not None:
                     out[label] = (float(close), (close / prev_close - 1) * 100)
-            # Last 1 Hour: move over the latest 4 completed candles, level at the end of them
-            pct = last_window_change(day, now_ist, 4)[0]
-            if pct is not None:
-                done = day[day.index + pd.Timedelta(minutes=15) <= now_ist]
-                out[AD_LAST_HOUR] = (float(done["close"].iloc[-1]), pct)
+            done = day[day.index + pd.Timedelta(minutes=15) <= now_ist]
+            for label, n_bars in AD_LAST_WINDOWS:
+                pct = last_window_change(day, now_ist, n_bars)[0]
+                if pct is not None:
+                    out[label] = (float(done["close"].iloc[-1]), pct)
             last = float(df["close"].iloc[-1])
             out["live"] = (last, (last / prev_close - 1) * 100)
     hit = _fetch_nse_all_indices().get("INDIA VIX")
@@ -3329,10 +3336,99 @@ def _vix_cell(value):
         ("#4B5563", "#F3F4F6", "#D1D5DB"))
     arrow = "▲" if pct > 0 else ("▼" if pct < 0 else "●")
     return (
-        f'<td style="background:{bg};border:1px solid {border};border-radius:14px;text-align:center;padding:10px 6px;">'
-        f'<div style="font-size:28px;font-weight:900;line-height:1.15;color:{colour};">{arrow} {pct:+.2f}%</div>'
-        f'<div style="font-size:18px;font-weight:900;margin-top:4px;color:#111827;">{level:,.2f}</div></td>'
+        f'<td style="background:{bg};border:1px solid {border};border-radius:14px;text-align:center;padding:8px 2px;">'
+        f'<div style="font-size:20px;font-weight:900;line-height:1.15;color:{colour};">{arrow} {pct:+.2f}%</div>'
+        f'<div style="font-size:13px;font-weight:900;margin-top:4px;color:#111827;">{level:,.2f}</div></td>'
     )
+
+
+def render_nifty_candle_dot():
+    """Dot coloured by the latest Nifty 50 15-min candle; stronger on a red-after-red breakdown."""
+    df = _to_15m(fetch_candles("^NSEI", "15m", "5d"))
+    if df.empty:
+        return
+    cur = df.iloc[-1]
+    prev = df.iloc[-2] if len(df) > 1 and df.index[-2].date() == df.index[-1].date() else None
+    glow = "none"
+    if cur["close"] < cur["open"]:
+        colour, text = "#F87171", "Red candle"
+        if prev is not None and prev["close"] < prev["open"] and cur["close"] < prev["low"]:
+            colour, text = "#C00000", "Two red candles, closing below the previous low"
+            glow = "0 0 0 5px rgba(255,0,0,0.35), 0 0 16px 6px #FF1A1A"
+    elif cur["close"] > cur["open"]:
+        colour, text = "#22C55E", "Green candle"
+    else:
+        colour, text = "#9CA3AF", "Flat candle"
+    start = df.index[-1]
+    forming = " (still forming)" if start + pd.Timedelta(minutes=15) > datetime.now(IST) else ""
+    st.markdown(
+        '<div style="display:flex;align-items:center;gap:14px;margin:6px 8px 10px;">'
+        f'<span style="width:28px;height:28px;border-radius:50%;background:{colour};box-shadow:{glow};"></span>'
+        f'<b>NIFTY 50 15-min {start.strftime("%d-%b %H:%M")}: {text}{forming}</b></div>',
+        unsafe_allow_html=True)
+
+
+PCR_SYMBOLS = {"NIFTY 50": "NIFTY", "BANKNIFTY": "BANKNIFTY",
+               "MIDCPNIFTY": "MIDCPNIFTY", "FINNIFTY": "FINNIFTY"}
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def fetch_index_pcr():
+    """Nearest-expiry PCR (total put OI / total call OI) for each A/D table index."""
+    def _one(item):
+        idx, sym = item
+        try:
+            m = fetch_multi_expiry_oi(sym).get("current_week") or {}
+            return idx, (m.get("pcr") or None, m.get("expiry_date", ""))
+        except Exception:
+            return idx, (None, "")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(pool.map(_one, PCR_SYMBOLS.items()))
+
+
+def pcr_at(points, hhmm, tolerance=10):
+    """Saved PCR closest to clock time `hhmm` (within `tolerance` minutes), else None."""
+    target = hhmm.hour * 60 + hhmm.minute
+    near = [(abs(m - target), v) for m, v in points if abs(m - target) <= tolerance]
+    return min(near)[1] if near else None
+
+
+def fetch_ad_pcr(session):
+    """{index: {column: (pcr, change over the window or None)}} from the snapshots the app has saved."""
+    live = fetch_index_pcr()
+    now_ist = datetime.now(IST)
+    session = session or now_ist.date()
+    end = datetime.combine(session, dtime(15, 30))
+    if session == now_ist.date():
+        done = now_ist.replace(tzinfo=None, minute=now_ist.minute // 15 * 15, second=0, microsecond=0)
+        end = min(end, done)
+    out = {}
+    for idx, sym in PCR_SYMBOLS.items():
+        points = []
+        for r in fetch_historical_data(sym, session.strftime("%Y-%m-%d"), expiry_type="current_week"):
+            try:
+                hh, mm = str(r["time"]).split(":")[:2]
+                if float(r["pcr"]) > 0:
+                    points.append((int(hh) * 60 + int(mm), float(r["pcr"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+        row = {label: (pcr_at(points, at), None) for label, at in AD_WINDOWS}
+        for label, n_bars in AD_LAST_WINDOWS:
+            last = pcr_at(points, end.time())
+            first = pcr_at(points, (end - timedelta(minutes=15 * n_bars)).time())
+            chg = None if last is None or first is None else last - first
+            row[label] = (last, chg)
+        row["live"] = (live[idx][0], None)
+        out[idx] = row
+    return out
+
+
+def _pcr_text(value):
+    pcr, chg = value
+    if pcr is None:
+        return "PCR --"
+    return f"PCR {pcr:.2f}" + (f" ({chg:+.2f})" if chg is not None else "")
 
 
 def render_ad_table(ad_list):
@@ -3340,10 +3436,11 @@ def render_ad_table(ad_list):
     live_pct = {**{k: v for k, v in hist["live_pct"].items() if v is not None}, **fetch_index_pct_map()}
     current = {row["index"]: row for row in ad_list}
     head = "".join(
-        f'<th style="{TABLE_HEAD}">{h}</th>'
+        f'<th style="{TABLE_HEAD}font-size:15px;">{h}</th>'
         for h in ["Index"] + AD_COLUMNS + ["Current Status"]
     )
     body = ""
+    pcr = fetch_ad_pcr(hist["session"])
     for idx in AD_ORDER:
         cur = current.get(idx)
         cur_counts, bias = None, None
@@ -3353,7 +3450,8 @@ def render_ad_table(ad_list):
                 "Bearish" if cur["advances"] < cur["declines"] else "Neutral")
         cells = "".join(
             _ad_cell(hist["data"].get(idx, {}).get(label, {}).get("counts"),
-                     hist["data"].get(idx, {}).get(label, {}).get("pct"))
+                     hist["data"].get(idx, {}).get(label, {}).get("pct"),
+                     pcr=pcr[idx][label])
             for label in AD_COLUMNS
         )
         weight = INDEX_WEIGHTS.get(idx)
@@ -3364,29 +3462,31 @@ def render_ad_table(ad_list):
                            '<div style="font-size:14px;font-weight:700;color:#6B7280;">(N/A)</div>')
         body += (
             '<tr><td style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;padding:10px 12px;">'
-            f'<div style="display:flex;align-items:center;gap:10px;"><span style="font-size:28px;">{AD_ICONS[idx]}</span>'
-            f'<div><div style="font-size:21px;font-weight:900;color:#111827;line-height:1.15;">{idx}</div>{weight_html}</div></div></td>'
-            f'{cells}{_ad_cell(cur_counts, live_pct.get(idx), bias)}</tr>'
+            f'<div style="display:flex;align-items:center;gap:10px;"><span style="font-size:20px;">{AD_ICONS[idx]}</span>'
+            f'<div><div style="font-size:15px;font-weight:900;color:#111827;line-height:1.15;">{idx}</div>{weight_html}</div></div></td>'
+            f'{cells}{_ad_cell(cur_counts, live_pct.get(idx), bias, pcr[idx]["live"])}</tr>'
         )
     vix = fetch_vix_ad_row()
     body += (
         '<tr><td style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;padding:10px 12px;">'
-        '<div style="display:flex;align-items:center;gap:10px;"><span style="font-size:28px;">⚡</span>'
-        '<div style="font-size:21px;font-weight:900;color:#111827;">INDIA VIX</div></div></td>'
-        + "".join(_vix_cell(vix[label]) for label in AD_COLUMNS + ["live"]) + '</tr>'
+        '<div style="display:flex;align-items:center;gap:10px;"><span style="font-size:20px;">⚡</span>'
+        '<div style="font-size:15px;font-weight:900;color:#111827;">INDIA VIX</div></div></td>'
+        + "".join(_vix_cell(vix[label]) for label in AD_COLUMNS + ["live"])
+        + '</tr>'
     )
     st.markdown(
-        f'<div style="{TABLE_BOX}"><table style="width:100%;table-layout:fixed;border-collapse:separate;'
-        f'border-spacing:6px;"><tr>{head}</tr>{body}</table></div>', unsafe_allow_html=True)
+        f'<div style="{TABLE_BOX}overflow-x:auto;"><table style="width:100%;min-width:1150px;table-layout:fixed;border-collapse:separate;'
+        f'border-spacing:4px;"><tr>{head}</tr>{body}</table></div>', unsafe_allow_html=True)
     note = ""
     if hist["session"] and hist["session"] != datetime.now(IST).date():
         note = f" History shown is for the last session ({hist['session'].strftime('%d-%b-%Y')})."
     st.caption(
-        "Each cell: index % change at 09:30, 09:45, 10:15 and 10:45 (vs previous close) with ▲advances ▼declines "
-        "●unchanged of its stocks at that moment, rebuilt from 15-min candles. Last 1 Hour is the move over the most "
-        "recent 4 completed 15-min candles (open of the first to close of the last), with advances/declines measured "
-        "over the same hour. Current Status uses NSE's live count and index %. INDIA VIX shows its % change and level; "
-        "red means VIX is up, green means it is down." + note
+        "Each cell: index % change with ▲advances ▼declines ●unchanged of its stocks. First 15/30/60/90 Min are "
+        "vs previous close at 09:30, 09:45, 10:15 and 10:45. Last 60/30/15 Min are the move over the latest 4/2/1 "
+        "completed 15-min candles. Current Status uses NSE's live count and index %. PCR is put OI / call OI for the "
+        "nearest expiry (green above 1, red below 1): at that clock time in the First columns, at the window end "
+        "with its change over the window in the Last columns, and live in Current Status. PCR -- means no snapshot "
+        "was saved near that time. INDIA VIX is red when up, green when down." + note
     )
 
 
@@ -3545,6 +3645,10 @@ def snapshot_ad_text(ad_list):
         if cur:
             bias = "Bullish" if cur["advances"] > cur["declines"] else ("Bearish" if cur["advances"] < cur["declines"] else "Neutral")
             parts.append(f"Current: {_fmt_pct(live.get(idx))} (A{cur['advances']} D{cur['declines']} U{cur['unchanged']}) {bias}")
+        row = fetch_ad_pcr(hist["session"])[idx]
+        parts.append(", ".join(
+            f"{'Current' if label == 'live' else label} {_pcr_text(row[label])}"
+            for label in AD_COLUMNS + ["live"]))
         lines.append(f"- {idx}: " + " | ".join(parts))
     vix = fetch_vix_ad_row()
     lines.append("- INDIA VIX: " + " | ".join(
@@ -3591,7 +3695,7 @@ def snapshot_heavyweights_text(symbol, items):
 
         lines.append(
             f"- {item['name']}{weight}: LTP {ltp:,.2f} ({item['chg_pct']:+.2f}%) | first 30m {_fmt_pct(m['first30'])} | "
-            f"second 30m {_fmt_pct(m['second30'])} | last 30m (to {m['last30_at'] or '--'}) {_fmt_pct(m['last30'])} | "
+            f"last 15m (to {m['last15_at'] or '--'}) {_fmt_pct(m['last15'])} | last 30m (to {m['last30_at'] or '--'}) {_fmt_pct(m['last30'])} | "
             f"last 60m (to {m['last60_at'] or '--'}) {_fmt_pct(m['last60'])} | "
             f"9EMA(15m) {level(m['ema9'])} | VWAP(15m) {level(m['vwap'])}")
     return "\n".join(lines)
@@ -3963,6 +4067,7 @@ def run_streamlit_ui():
                 render_vix_line()
 
                 # Requirement 2: One-line Advance / Decline Ratio for each of the 4 indices
+                render_nifty_candle_dot()
                 st.markdown("#### 📈 Index Advance / Decline Ratio")
                 ad_list = fetch_all_advance_declines()
                 render_ad_table(ad_list)

@@ -3092,6 +3092,182 @@ def scorecard_card_html(sym, pct, ltp, card, side):
     )
 
 
+# Relative strength (sector vs Nifty 50) and stock screen
+def _rs_s(label, ticker, stocks, nse=None):
+    return label, (ticker, nse or label.upper(), stocks.split())
+
+
+RS_SECTORS = dict([
+    _rs_s("Nifty Bank", "^NSEBANK", "HDFCBANK ICICIBANK SBIN KOTAKBANK AXISBANK INDUSINDBK BANKBARODA PNB CANBK AUBANK FEDERALBNK IDFCFIRSTB"),
+    _rs_s("FinNifty", "NIFTY_FIN_SERVICE.NS", "HDFCBANK ICICIBANK BAJFINANCE KOTAKBANK SBIN AXISBANK BAJAJFINSV SBILIFE HDFCLIFE SHRIRAMFIN CHOLAFIN PFC RECLTD MUTHOOTFIN", "NIFTY FINANCIAL SERVICES"),
+    _rs_s("Nifty IT", "^CNXIT", "TCS INFY HCLTECH WIPRO TECHM PERSISTENT COFORGE MPHASIS OFSS"),
+    _rs_s("Nifty Auto", "^CNXAUTO", "MARUTI M&M TATAMOTORS BAJAJ-AUTO EICHERMOT HEROMOTOCO TVSMOTOR ASHOKLEY BHARATFORG BOSCHLTD MOTHERSON"),
+    _rs_s("Nifty FMCG", "^CNXFMCG", "HINDUNILVR ITC NESTLEIND BRITANNIA TATACONSUM DABUR GODREJCP MARICO COLPAL VBL"),
+    _rs_s("Nifty Pharma", "^CNXPHARMA", "SUNPHARMA CIPLA DRREDDY DIVISLAB LUPIN AUROPHARMA TORNTPHARM ZYDUSLIFE ALKEM BIOCON"),
+    _rs_s("Nifty Metal", "^CNXMETAL", "TATASTEEL JSWSTEEL HINDALCO VEDL JINDALSTEL NMDC SAIL NATIONALUM HINDZINC APLAPOLLO"),
+    _rs_s("Nifty Realty", "^CNXREALTY", "DLF GODREJPROP OBEROIRLTY PRESTIGE PHOENIXLTD LODHA BRIGADE SOBHA"),
+    _rs_s("Nifty Media", "^CNXMEDIA", "ZEEL SUNTV PVRINOX NETWORK18 SAREGAMA NAZARA"),
+    _rs_s("Nifty PSU Bank", "^CNXPSUBANK", "SBIN BANKBARODA PNB CANBK UNIONBANK INDIANB BANKINDIA MAHABANK"),
+    _rs_s("Nifty Private Bank", "NIFTY_PVT_BANK.NS", "HDFCBANK ICICIBANK KOTAKBANK AXISBANK INDUSINDBK FEDERALBNK IDFCFIRSTB YESBANK RBLBANK BANDHANBNK"),
+    _rs_s("Nifty Energy", "^CNXENERGY", "RELIANCE NTPC POWERGRID ONGC COALINDIA BPCL IOC GAIL TATAPOWER ADANIGREEN"),
+    _rs_s("Nifty Oil & Gas", "NIFTY_OIL_AND_GAS.NS", "RELIANCE ONGC IOC BPCL GAIL HINDPETRO OIL PETRONET IGL MGL"),
+    _rs_s("Nifty Healthcare", "NIFTY_HEALTHCARE.NS", "SUNPHARMA DIVISLAB CIPLA DRREDDY APOLLOHOSP MAXHEALTH LUPIN FORTIS TORNTPHARM", "NIFTY HEALTHCARE INDEX"),
+    _rs_s("Nifty Consumer Durables", "NIFTY_CONSR_DURBL.NS", "TITAN DIXON HAVELLS VOLTAS BLUESTARCO CROMPTON KALYANKJIL AMBER"),
+])
+RS_TFS = ["15 Min", "30 Min", "60 Min", "Daily", "Weekly"]
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _rs_long_candles(ticker, interval, period):
+    return fetch_candles(ticker, interval, period)
+
+
+def _rs_done_15m(ticker):
+    df = _to_15m(fetch_candles(ticker, "15m", "1mo"))
+    return df if df.empty else df[df.index + pd.Timedelta(minutes=15) <= datetime.now(IST)]
+
+
+def _rs_returns(ticker):
+    m15 = _rs_done_15m(ticker)
+    day = _rs_long_candles(ticker, "1d", "1y")
+    if len(m15) < 5 or len(day) < 10:
+        return None
+    last = float(m15["close"].iloc[-1])
+    out = {tf: last / float(m15["close"].iloc[-1 - n]) - 1 for tf, n in zip(RS_TFS, (1, 2, 4))}
+    today = m15.index[-1].date()
+    before = day[day.index.date < today]
+    week = before[before.index.date < today - timedelta(days=today.weekday())]
+    if before.empty or week.empty:
+        return None
+    out["Daily"] = last / float(before["close"].iloc[-1]) - 1
+    out["Weekly"] = last / float(week["close"].iloc[-1]) - 1
+    return out
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def fetch_rs_table():
+    """Ratio (1 + sector return) / (1 + Nifty return), ranked strongest first."""
+    nifty = _rs_returns("^NSEI")
+    if not nifty:
+        return pd.DataFrame()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda s: _rs_returns(s[0]), RS_SECTORS.values()))
+    rows = []
+    for name, ret in zip(RS_SECTORS, results):
+        if ret:
+            ratios = {tf: (1 + ret[tf]) / (1 + nifty[tf]) for tf in RS_TFS}
+            rows.append({"Sector": name, **ratios,
+                         "Beats Nifty": sum(v > 1 for v in ratios.values()),
+                         "Average": sum(ratios.values()) / len(ratios)})
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values(["Beats Nifty", "Average"], ascending=False).reset_index(drop=True)
+
+
+def _rs_constituents(name):
+    _, nse_name, fallback = RS_SECTORS[name]
+    try:
+        res = _get_nse_session().get(
+            f"https://www.nseindia.com/api/equity-stockIndices?index={requests.utils.quote(nse_name)}", timeout=8)
+        res.raise_for_status()
+        codes = [r["symbol"] for r in res.json()["data"] if not r["symbol"].upper().startswith("NIFTY")]
+        if codes:
+            return codes
+    except Exception:
+        pass
+    return fallback
+
+
+def evaluate_rs_stock(code, bullish):
+    ticker = f"{YF_ALIAS.get(code, code)}.NS"
+    m15 = _rs_done_15m(ticker)
+    daily = _rs_long_candles(ticker, "1d", "1y")
+    weekly = _rs_long_candles(ticker, "1wk", "5y")
+    if len(m15) < 50 or len(daily) < 50 or len(weekly) < 50:
+        return None
+    side = 1 if bullish else -1
+    ltp = float(m15["close"].iloc[-1])
+    frames = [m15["close"]]
+    frames += [m15["close"].resample(rule, offset="15min").last().dropna() for rule in ("30min", "60min")]
+    frames += [daily["close"], weekly["close"]]
+    ema_ok = sum(
+        all(side * (ltp - float(c.ewm(span=n, adjust=False).mean().iloc[-1])) > 0 for n in (20, 50))
+        for c in frames)
+    today = m15.index[-1].date()
+    session = m15[m15.index.date == today]
+    prev = daily[daily.index.date < today].iloc[-1]
+    pd_break = ltp > prev["high"] if bullish else ltp < prev["low"]
+    # consolidation: the 12 candles before the latest one stayed within 1.5%
+    box = m15.iloc[-13:-1]
+    high, low = box["high"].max(), box["low"].min()
+    range_break = (high - low) / low <= 0.015 and (ltp > high if bullish else ltp < low)
+    volume = session["volume"].sum()
+    vwap = ((session[["high", "low", "close"]].mean(axis=1) * session["volume"]).sum() / volume) if volume else None
+    vwap_ok = vwap is not None and side * (ltp - vwap) > 0
+    breakout = bool(pd_break or range_break)
+    met = (ema_ok == 5) + breakout + vwap_ok
+    word = "BULLISH" if bullish else "BEARISH"
+    signal = f"{'🟢' if bullish else '🔴'} {word}" if met == 3 else ("🟡 Watch" if met == 2 else "-")
+    broke = " + ".join(t for t, ok in (("PDH" if bullish else "PDL", pd_break), ("Range", range_break)) if ok)
+    return {"Stock": code, "LTP": round(ltp, 2), "EMA 20/50 (of 5 TF)": f"{ema_ok}/5",
+            "Breakout": broke or "No", "15m VWAP": "✅" if vwap_ok else "❌", "Signal": signal,
+            "_rank": met * 10 + ema_ok}
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def fetch_rs_stocks(name, bullish):
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        rows = [r for r in pool.map(lambda c: evaluate_rs_stock(c, bullish), _rs_constituents(name)) if r]
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values("_rank", ascending=False).drop(columns="_rank")
+
+
+def _rs_style(df):
+    return (df.style.format({tf: "{:.4f}" for tf in RS_TFS + ["Average"]})
+            .map(lambda v: "background-color:#DCFCE7;color:#15803D;font-weight:800" if v > 1
+                 else "background-color:#FEE2E2;color:#B91C1C;font-weight:800", subset=RS_TFS + ["Average"]))
+
+
+def render_rs_section():
+    """Draw the RS tables and return them as text for the copy snapshot."""
+    st.markdown("### 💪 RS (Relative Strength) — Sector vs Nifty 50")
+    table = fetch_rs_table()
+    if table.empty:
+        st.warning("Could not fetch sector data right now.")
+        return "RS: unavailable"
+    n = min(3, len(table) // 2)
+    top, bottom = table.head(n), table.tail(n).iloc[::-1]
+    text = []
+    for title, part in (("🟢 Strongest 3 sectors", top), ("🔴 Weakest 3 sectors", bottom)):
+        st.markdown(f"**{title}**")
+        st.dataframe(_rs_style(part), hide_index=True, width="stretch")
+        text.append(f"RS {title}\n{part.round(4).to_string(index=False)}")
+    with st.expander("Show all sectors"):
+        st.dataframe(_rs_style(table), hide_index=True, width="stretch")
+    st.caption("Ratio = (1 + sector % change) / (1 + Nifty % change). Above 1 beats Nifty. 15/30/60 Min use completed "
+               "candles; Daily is vs previous close; Weekly is vs last week's close. Ranked by timeframes beating "
+               "Nifty, then average ratio.")
+
+    for bullish, part in ((True, top.head(2)), (False, bottom.head(2))):
+        st.markdown(f"#### {'🟢 Bullish' if bullish else '🔴 Bearish'} stock screen")
+        for _, row in part.iterrows():
+            name, beats = row["Sector"], int(row["Beats Nifty"])
+            aligned = beats if bullish else len(RS_TFS) - beats
+            st.markdown(f"**{name}** — {'beats' if bullish else 'lags'} Nifty on {aligned}/5 timeframes")
+            stocks = fetch_rs_stocks(name, bullish)
+            if stocks.empty:
+                st.info("Stock data not available.")
+                continue
+            st.dataframe(stocks, hide_index=True, width="stretch")
+            picks = stocks[stocks["Signal"].str.contains("ISH")]["Stock"].tolist()
+            text.append(f"{name} {'bullish' if bullish else 'bearish'} picks: {', '.join(picks) or 'none'}")
+    st.caption("BULLISH / BEARISH needs all three: price above / below 20 and 50 EMA on all 5 timeframes; a previous "
+               "day high / low break or a break of a 3-hour range (1.5% wide or less); and price above / below "
+               "15m VWAP. Watch = two of three. This is a rule-based screen, not investment advice.")
+    return "\n\n".join(text)
+
+
 def render_fno_scorecards():
     st.markdown("### 🎯 F&O Top 5 Gainers & Losers — Scorecard")
     movers, source = fetch_fno_movers()
@@ -4216,6 +4392,7 @@ def run_streamlit_ui():
 
                 render_fno_scorecards()
                 stock_snap.append(snapshot_scorecard_text())
+                stock_snap.append(render_rs_section())
                 render_copy_snapshot(
                     stock_copy_slot, "", "", stock_snap,
                     header=f"STOCKS SNAPSHOT | {datetime.now(IST).strftime('%d-%b-%Y %H:%M:%S')} IST",

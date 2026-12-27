@@ -3518,29 +3518,57 @@ def _vix_cell(value):
     )
 
 
+DOT_SLOTS = 26  # 09:15, 09:30 ... 15:30
+# light to dark: each further candle of the same colour moves one step darker
+DOT_SHADES = {
+    "green": ["#86EFAC", "#4ADE80", "#22C55E", "#15803D", "#0B4F26"],
+    "red": ["#FCA5A5", "#F87171", "#EF4444", "#B91C1C", "#6B0F0F"],
+    "flat": ["#9CA3AF"],
+}
+
+
+def candle_dots(day):
+    """{candle start time: (kind, streak)} for one session's 15-min candles."""
+    out, prev_kind, streak = {}, None, 0
+    for start, c in day.iterrows():
+        kind = "green" if c["close"] > c["open"] else ("red" if c["close"] < c["open"] else "flat")
+        streak = streak + 1 if kind == prev_kind else 1
+        out[start.time()] = (kind, streak)
+        prev_kind = kind
+    return out
+
+
 def render_nifty_candle_dot():
-    """Dot coloured by the latest Nifty 50 15-min candle; stronger on a red-after-red breakdown."""
+    """One dot per Nifty 50 15-min candle of the latest session."""
     df = _to_15m(fetch_candles("^NSEI", "15m", "5d"))
     if df.empty:
         return
-    cur = df.iloc[-1]
-    prev = df.iloc[-2] if len(df) > 1 and df.index[-2].date() == df.index[-1].date() else None
-    glow = "none"
-    if cur["close"] < cur["open"]:
-        colour, text = "#F87171", "Red candle"
-        if prev is not None and prev["close"] < prev["open"] and cur["close"] < prev["low"]:
-            colour, text = "#C00000", "Two red candles, closing below the previous low"
-            glow = "0 0 0 5px rgba(255,0,0,0.35), 0 0 16px 6px #FF1A1A"
-    elif cur["close"] > cur["open"]:
-        colour, text = "#22C55E", "Green candle"
-    else:
-        colour, text = "#9CA3AF", "Flat candle"
-    start = df.index[-1]
-    forming = " (still forming)" if start + pd.Timedelta(minutes=15) > datetime.now(IST) else ""
+    session = df.index[-1].date()
+    dots = candle_dots(df[df.index.date == session])
+    now_ist = datetime.now(IST)
+    first = datetime.combine(session, dtime(9, 15))
+    cells = ""
+    for i in range(DOT_SLOTS):
+        at = first + timedelta(minutes=15 * i)
+        hit = dots.get(at.time())
+        tip = f"{at:%H:%M}: no candle"
+        style = "background:transparent;border:2px dashed #CBD5E1;"
+        if hit:
+            kind, streak = hit
+            shades = DOT_SHADES[kind]
+            style = f"background:{shades[min(streak, len(shades)) - 1]};border:2px solid transparent;"
+            forming = session == now_ist.date() and at + timedelta(minutes=15) > now_ist.replace(tzinfo=None)
+            if forming:
+                style = style.replace("solid transparent", "solid #111827")
+            tip = f"{at:%H:%M}: {kind}, {streak} in a row" + (" (still forming)" if forming else "")
+        cells += (
+            f'<div title="{tip}" style="display:flex;flex-direction:column;align-items:center;gap:3px;">'
+            f'<span style="width:26px;height:26px;border-radius:50%;box-sizing:border-box;{style}"></span>'
+            f'<span style="font-size:11px;">{at:%H:%M}</span></div>'
+        )
     st.markdown(
-        '<div style="display:flex;align-items:center;gap:14px;margin:6px 8px 10px;">'
-        f'<span style="width:28px;height:28px;border-radius:50%;background:{colour};box-shadow:{glow};"></span>'
-        f'<b>NIFTY 50 15-min {start.strftime("%d-%b %H:%M")}: {text}{forming}</b></div>',
+        f'<div style="margin:6px 8px 12px;"><b>NIFTY 50 — 15-min candles, {session:%d-%b}</b>'
+        f'<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">{cells}</div></div>',
         unsafe_allow_html=True)
 
 

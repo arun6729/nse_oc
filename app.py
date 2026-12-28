@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import base64
 import io
@@ -1824,43 +1825,94 @@ def _fetch_dhan_mcx_option_chain(fut_sec_id, expiry_iso, dhan_cfg):
         return None, str(e)
 
 
+MCX_SNAPSHOT_DIR = "mcx_snapshots"
+
+
+def _download_mcxindia_chains(expiries):
+    """
+    Fetch the full option chain for each {symbol: expiry_iso} through one real browser window,
+    because mcxindia.com rejects plain HTTP clients. Returns ({symbol: rows}, {symbol: error}).
+    """
+    chains, errors = {}, {}
+    try:
+        from playwright.sync_api import sync_playwright
+        if sys.platform == "win32" and hasattr(asyncio, "WindowsProactorEventLoopPolicy"):
+            # Playwright starts a subprocess, which needs the Proactor loop on Windows
+            asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+        with sync_playwright() as p:
+            # Visible browser moved off-screen: headless ones may be blocked
+            browser = p.chromium.launch(headless=False, args=["--window-position=-32000,-32000"])
+            try:
+                page = browser.new_page()
+                page.goto("https://www.mcxindia.com/market-data/option-chain",
+                          wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(5000)  # let the site's cookies get set
+                for symbol, expiry_iso in expiries.items():
+                    try:
+                        expiry = datetime.strptime(expiry_iso, "%Y-%m-%d").strftime("%d%b%Y").lower()
+                        res = page.evaluate(
+                            """async ([symbol, expiry]) => {
+                                const q = new URLSearchParams({
+                                    InstrumentType: "optfut", Symbol: symbol, Expiry: expiry});
+                                const r = await fetch("/GetOptionChain?" + q, {
+                                    headers: {"X-Requested-With": "XMLHttpRequest"},
+                                    signal: AbortSignal.timeout(20000)});
+                                return {status: r.status, text: await r.text()};
+                            }""",
+                            [symbol, expiry],
+                        )
+                        if res["status"] != 200:
+                            errors[symbol] = f"MCX website HTTP {res['status']}"
+                        else:
+                            chains[symbol] = json.loads(res["text"]).get("Data") or []
+                    except Exception as e:
+                        errors[symbol] = f"MCX website: {e}"
+                    page.wait_for_timeout(1500)  # gentle gap between requests
+            finally:
+                browser.close()
+    except Exception as e:
+        for symbol in expiries:
+            if symbol not in chains:
+                errors.setdefault(symbol, f"MCX browser: {e}")
+    return chains, errors
+
+
+def _save_mcx_chain_csv(symbol, expiry_iso, rows):
+    """Keep every strike of this hour's chain (the database stores only the totals)."""
+    try:
+        os.makedirs(MCX_SNAPSHOT_DIR, exist_ok=True)
+        stamp = datetime.now(IST).strftime("%Y%m%d_%H00")
+        path = os.path.join(MCX_SNAPSHOT_DIR, f"{symbol}_{expiry_iso}_{stamp}.csv")
+        pd.DataFrame(rows).to_csv(path, index=False)
+    except OSError:
+        pass  # a locked or full disk must not stop the database snapshot
+
+
+def _summarise_mcxindia_chain(rows):
+    if not rows:
+        return None, "MCX website returned no rows"
+    total_ce = int(sum(float(r.get("CE_OpenInterest") or 0) for r in rows))
+    total_pe = int(sum(float(r.get("PE_OpenInterest") or 0) for r in rows))
+    if not (total_ce or total_pe):
+        return None, "MCX website returned no OI"
+    return {
+        "spot_price": float(rows[0].get("UnderlyingValue") or 0),
+        "total_ce_oi": total_ce,
+        "total_pe_oi": total_pe,
+        "diff_ce_pe": total_pe - total_ce,
+        "pcr": round(total_pe / total_ce, 4) if total_ce else 0.0,
+        "source": "MCX India",
+    }, None
+
+
 def _fetch_mcxindia_option_chain(symbol, expiry_iso):
-    """Read the data behind mcxindia.com/market-data/option-chain."""
+    """Single-commodity fetch (used by the source test)."""
     if not expiry_iso:
         return None, "Missing expiry"
-    page = "https://www.mcxindia.com/market-data/option-chain"
-    expiry = datetime.strptime(expiry_iso, "%Y-%m-%d").strftime("%d%b%Y").upper()
-    try:
-        try:  # looks like a real Chrome browser, so it is blocked less often
-            from curl_cffi import requests as browser
-            sess = browser.Session(impersonate="chrome")
-        except ImportError:
-            sess = requests.Session()
-            sess.headers["User-Agent"] = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-        sess.get(page, timeout=10)  # picks up the site cookies
-        res = sess.post(
-            "https://www.mcxindia.com/backpage.aspx/GetOptionChain",
-            json={"Commodity": symbol, "Expiry": expiry}, timeout=12,
-            headers={"Referer": page, "X-Requested-With": "XMLHttpRequest",
-                     "Content-Type": "application/json; charset=UTF-8"})
-        if res.status_code != 200:
-            return None, f"MCX website HTTP {res.status_code}"
-        rows = ((res.json().get("d") or {}).get("Data")) or []
-        total_ce = int(sum(float(r.get("CE_OpenInterest") or 0) for r in rows))
-        total_pe = int(sum(float(r.get("PE_OpenInterest") or 0) for r in rows))
-        if not (total_ce or total_pe):
-            return None, "MCX website returned no OI"
-        return {
-            "spot_price": float(rows[0].get("UnderlyingValue") or 0),
-            "total_ce_oi": total_ce,
-            "total_pe_oi": total_pe,
-            "diff_ce_pe": total_pe - total_ce,
-            "pcr": round(total_pe / total_ce, 4) if total_ce else 0.0,
-            "source": "MCX India",
-        }, None
-    except Exception as e:
-        return None, f"MCX website: {e}"
+    chains, errors = _download_mcxindia_chains({symbol: expiry_iso})
+    if symbol not in chains:
+        return None, errors.get(symbol, "MCX website: no response")
+    return _summarise_mcxindia_chain(chains[symbol])
 
 
 def _fetch_mcxlib_option_chain(symbol, expiry_iso):
@@ -1916,6 +1968,9 @@ def collect_mcx_commodities_once(target_symbols=None):
     saved = 0
     errors = []
 
+    expiries = {c["symbol"]: meta_map.get(c["symbol"], {}).get("option_expiry", "") for c in specs}
+    chains, web_errors = _download_mcxindia_chains({k: v for k, v in expiries.items() if v})
+
     for idx, spec in enumerate(specs):
         sym = spec["symbol"]
         meta = meta_map.get(sym, {})
@@ -1925,7 +1980,11 @@ def collect_mcx_commodities_once(target_symbols=None):
 
         oc_res = None
         err = None
-        oc_res, err = _fetch_mcxindia_option_chain(sym, expiry_iso)
+        if sym in chains:
+            _save_mcx_chain_csv(sym, expiry_iso, chains[sym])
+            oc_res, err = _summarise_mcxindia_chain(chains[sym])
+        else:
+            err = web_errors.get(sym, "Missing expiry")
         if not oc_res and dhan_cfg:
             time.sleep(3.1)  # Dhan optionchain rate limit: max 1 req / 3s
             oc_res, dhan_err = _fetch_dhan_mcx_option_chain(fut_sec_id, expiry_iso, dhan_cfg)
@@ -2617,11 +2676,13 @@ def _background_collector_loop():
         mcx_open, mcx_msg = is_mcx_market_open(now_ist)
         if (mcx_open or force_market) and last_mcx_hour != current_hour_key:
             try:
-                _, mcx_status = collect_mcx_commodities_once()
+                mcx_saved, mcx_status = collect_mcx_commodities_once()
             except Exception as e:
+                mcx_saved = 0
                 mcx_status = f"MCX fetch error: {e}"
             with COLLECTOR_STATE_LOCK:
-                COLLECTOR_STATE["last_mcx_hour"] = current_hour_key
+                if mcx_saved:  # a failed hour is retried on the next cycle
+                    COLLECTOR_STATE["last_mcx_hour"] = current_hour_key
                 COLLECTOR_STATE["last_mcx_fetch_at"] = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
                 COLLECTOR_STATE["last_mcx_status"] = mcx_status
         elif not (mcx_open or force_market):
@@ -3668,10 +3729,10 @@ def _vix_cell(value):
     level, pct = value
     if level is None:
         return _ad_cell(None, None)
-    # Colours are inverted: a rising VIX is bearish for the market
+    # Green when VIX rises, red when it falls
     colour, bg, border = (
-        ("#B91C1C", "#FEE2E2", "#FCA5A5") if pct > 0 else
-        ("#15803D", "#DCFCE7", "#86EFAC") if pct < 0 else
+        ("#15803D", "#DCFCE7", "#86EFAC") if pct > 0 else
+        ("#B91C1C", "#FEE2E2", "#FCA5A5") if pct < 0 else
         ("#4B5563", "#F3F4F6", "#D1D5DB"))
     arrow = "▲" if pct > 0 else ("▼" if pct < 0 else "●")
     return (
@@ -3725,13 +3786,14 @@ def render_nifty_candle_dot():
                 style = style.replace("solid transparent", "solid #111827")
             tip = f"{at:%H:%M}: {kind}, {streak} in a row" + (" (still forming)" if forming else "")
         cells += (
-            f'<div title="{tip}" style="display:flex;flex-direction:column;align-items:center;gap:3px;">'
-            f'<span style="width:26px;height:26px;border-radius:50%;box-sizing:border-box;{style}"></span>'
-            f'<span style="font-size:11px;">{at:%H:%M}</span></div>'
+            f'<div title="{tip}" style="display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0;">'
+            f'<span style="width:100%;max-width:56px;aspect-ratio:1;border-radius:50%;box-sizing:border-box;{style}"></span>'
+            f'<span style="font-size:12px;font-weight:700;color:#475569;white-space:nowrap;">{at:%H:%M}</span></div>'
         )
     st.markdown(
-        f'<div style="margin:6px 8px 12px;"><b>NIFTY 50 — 15-min candles, {session:%d-%b}</b>'
-        f'<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">{cells}</div></div>',
+        f'<div style="{TABLE_BOX}margin:6px 0 12px;padding:12px 14px;color:#111827;"><b>NIFTY 50 — 15-min candles, {session:%d-%b}</b>'
+        f'<div style="overflow-x:auto;"><div style="display:grid;grid-template-columns:repeat({DOT_SLOTS},minmax(0,1fr));'
+        f'column-gap:6px;min-width:900px;margin-top:12px;">{cells}</div></div></div>',
         unsafe_allow_html=True)
 
 
@@ -3853,7 +3915,7 @@ def render_ad_table(ad_list):
         "completed 15-min candles. Current Status uses NSE's live count and index %. PCR is put OI / call OI for the "
         "nearest expiry (green above 1, red below 1): at that clock time in the First columns, at the window end "
         "with its change over the window in the Last columns, and live in Current Status. PCR -- means no snapshot "
-        "was saved near that time. INDIA VIX is red when up, green when down." + note
+        "was saved near that time. INDIA VIX is green when up, red when down." + note
     )
 
 
@@ -4639,13 +4701,10 @@ def run_streamlit_ui():
                 mcx_hist_date = st.date_input("Select MCX date", value=datetime.now(IST).date(), key="mcx_hist_date")
 
             st.caption(dhan_token_status())
-            if not get_dhan_secrets():
-                st.info(
-                    "Live MCX Option Chain OI requires free DhanHQ Data API credentials (`client_id` & `access_token`) "
-                    "in **Sidebar → Configure Dhan MCX API**, because MCX India blocks automated scraping with HTTP 403 "
-                    "and Groww restricts MCX option chain endpoints. Active MCX Expiry Dates below are loaded live automatically.",
-                    title="Dhan MCX API setup needed for live CE/PE OI",
-                )
+            st.caption(
+                "Option chain OI is read from mcxindia.com once an hour through an off-screen browser (needs Playwright). "
+                "Dhan credentials in the sidebar are an optional backup. Full strike data is saved in mcx_snapshots."
+            )
 
             if manual_mcx_fetch:
                 with st.spinner("Fetching MCX commodity option chain hourly snapshot..."):

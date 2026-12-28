@@ -1,4 +1,5 @@
 import csv
+import base64
 import io
 import json
 import os
@@ -496,9 +497,36 @@ def get_google_sheets_secrets():
     }
 
 
+def _token_expiry(token):
+    """Expiry time inside a Dhan (JWT) access token, or 0 if it cannot be read."""
+    try:
+        body = token.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))["exp"])
+    except Exception:
+        return 0.0
+
+
+def dhan_token_status():
+    cfg = get_dhan_secrets()
+    if not cfg:
+        return "Dhan: no credentials found (secrets need a [dhan] section with client_id and access_token)."
+    exp = _token_expiry(cfg["access_token"])
+    if not exp:
+        return "Dhan: token found, but it does not look like a valid access token. Copy the whole token again."
+    when = datetime.fromtimestamp(exp, tz=IST).strftime("%d-%b %H:%M IST")
+    return f"Dhan token {'EXPIRED on' if exp < time.time() else 'valid until'} {when}."
+
+
 def get_dhan_secrets():
     """Read optional DhanHQ v2 API credentials for live MCX option chains."""
     dh = _read_secret_section("dhan")
+    try:  # a token in app secrets beats an older one saved earlier from the sidebar
+        fresh = dict(st.secrets["dhan"])
+        if _token_expiry(str(fresh.get("access_token", "")).strip()) > _token_expiry(
+                str(dh.get("access_token", "")).strip()):
+            dh = {**dh, **fresh}
+    except Exception:
+        pass
     client_id = str(dh.get("client_id", "")).strip()
     access_token = str(dh.get("access_token", "")).strip()
     if (
@@ -1107,7 +1135,7 @@ def _extract_groww_active_expiry(oc_json):
     return None
 
 
-def fetch_multi_expiry_oi(symbol):
+def _fetch_multi_expiry_public(symbol):
     """
     Fetch Total CE OI and Total PE OI for:
       - current_week
@@ -1338,6 +1366,98 @@ def fetch_top7_heavyweights(symbol):
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         return list(pool.map(_load, stocks))
+
+
+DHAN_INDEX_IDS = {"NIFTY": 13, "BANKNIFTY": 25, "FINNIFTY": 27, "MIDCPNIFTY": 442}
+DHAN_OI_LOCK = threading.Lock()
+DHAN_OI_CACHE = {}  # symbol -> (timestamp, data)
+OI_ERRORS = {}  # symbol -> why the last fetch returned nothing
+
+
+def _dhan_post(path, payload, cfg):
+    res = requests.post(
+        f"https://api.dhan.co/v2/{path}", json=payload, timeout=12,
+        headers={"client-id": cfg["client_id"], "access-token": cfg["access_token"]})
+    if res.status_code != 200:
+        raise RuntimeError(f"Dhan HTTP {res.status_code}: {res.text[:150]}")
+    return res.json().get("data")
+
+
+def _fetch_dhan_index_oi(symbol):
+    """(expiry-wise OI totals, error) from DhanHQ, which also works from cloud servers."""
+    cfg, scrip = get_dhan_secrets(), DHAN_INDEX_IDS.get(symbol.upper())
+    if not cfg or not scrip:
+        return {}, "Dhan client_id / access_token not set in secrets"
+    with DHAN_OI_LOCK:
+        hit = DHAN_OI_CACHE.get(symbol)
+        if hit and time.time() - hit[0] < 120:
+            return hit[1], None
+        try:
+            base = {"UnderlyingScrip": scrip, "UnderlyingSeg": "IDX_I"}
+            dates = [_parse_date_flexible(d) for d in _dhan_post("optionchain/expirylist", base, cfg)]
+            selected = _select_three_expiries([d for d in dates if d])
+            totals, out = {}, {}
+            for exp in sorted({d for d in selected.values() if d}):
+                time.sleep(3.1)  # Dhan allows one option-chain request every 3 seconds
+                chain = _dhan_post("optionchain", {**base, "Expiry": exp.isoformat()}, cfg)["oc"].values()
+                totals[exp] = tuple(sum(int((n.get(k) or {}).get("oi") or 0) for n in chain) for k in ("ce", "pe"))
+            for exp_type, exp in selected.items():
+                ce, pe = totals.get(exp, (0, 0))
+                if ce or pe:
+                    out[exp_type] = {"expiry_date": exp.isoformat(), "total_ce_oi": ce, "total_pe_oi": pe,
+                                     "diff_oi": pe - ce, "pcr": round(pe / ce, 4) if ce else 0.0}
+            if not out:
+                return {}, "Dhan returned an empty option chain"
+            DHAN_OI_CACHE[symbol] = (time.time(), out)
+            return out, None
+        except Exception as e:
+            return {}, str(e)
+
+
+def _has_oi(data):
+    return any(v.get("total_ce_oi", 0) > 0 or v.get("total_pe_oi", 0) > 0 for v in (data or {}).values())
+
+
+def fetch_multi_expiry_oi(symbol):
+    """NSE, then Groww, then DhanHQ. Rows with zero OI are never returned or saved."""
+    try:
+        data = _fetch_multi_expiry_public(symbol)
+    except Exception:
+        data = {}
+    if _has_oi(data):
+        OI_ERRORS.pop(symbol, None)
+        return data
+    data, err = _fetch_dhan_index_oi(symbol)
+    if err:
+        OI_ERRORS[symbol] = f"NSE and Groww gave no OI. {err}"
+    else:
+        OI_ERRORS.pop(symbol, None)
+    return data
+
+
+def test_oi_sources(symbol):
+    """One line per data source, saying whether it works right now."""
+    lines = []
+    try:
+        res = _get_nse_session(force_refresh=True).get(
+            f"https://www.nseindia.com/api/option-chain-contract-info?symbol={symbol}", timeout=10)
+        ok = res.status_code == 200 and _has_oi(_fetch_nse_all_expiries_oi(symbol))
+        lines.append(f"NSE: {'OK' if ok else f'no OI (HTTP {res.status_code})'}")
+    except Exception as e:
+        lines.append(f"NSE: failed ({e})")
+    data, err = _fetch_groww_oc_with_err(symbol)
+    lines.append(f"Groww: {'reachable' if data else f'failed ({err})'}")
+    DHAN_OI_CACHE.pop(symbol, None)
+    _, err = _fetch_dhan_index_oi(symbol)
+    lines.append(f"DhanHQ: {'OK' if not err else err}")
+    contract = fetch_mcx_contract_metadata().get("CRUDEOIL") or {}
+    expiry = contract.get("option_expiry", "")
+    res, err = _fetch_mcxindia_option_chain("CRUDEOIL", expiry)
+    lines.append(f"MCX website (CRUDEOIL {expiry}): {'OK' if res else err}")
+    with COLLECTOR_STATE_LOCK:
+        lines.append(f"Last collector run: {COLLECTOR_STATE.get('last_fetch_status')}")
+        lines.append(f"MCX: {COLLECTOR_STATE.get('last_mcx_status')}")
+    return lines
 
 
 def _fetch_nse_all_indices():
@@ -1631,6 +1751,8 @@ def fetch_mcx_contract_metadata(force_refresh=False):
         futs = sorted(futs_by_sym[sym], key=lambda x: x[0])
         opt_exps = sorted(opt_exps_by_sym[sym])
         nearest_fut = futs[0] if futs else (None, None, "")
+        if opt_exps:
+            nearest_fut = next((f for f in futs if f[0] >= opt_exps[0]), nearest_fut)
         meta[sym] = {
             "symbol": sym,
             "label": c["label"],
@@ -1702,6 +1824,45 @@ def _fetch_dhan_mcx_option_chain(fut_sec_id, expiry_iso, dhan_cfg):
         return None, str(e)
 
 
+def _fetch_mcxindia_option_chain(symbol, expiry_iso):
+    """Read the data behind mcxindia.com/market-data/option-chain."""
+    if not expiry_iso:
+        return None, "Missing expiry"
+    page = "https://www.mcxindia.com/market-data/option-chain"
+    expiry = datetime.strptime(expiry_iso, "%Y-%m-%d").strftime("%d%b%Y").upper()
+    try:
+        try:  # looks like a real Chrome browser, so it is blocked less often
+            from curl_cffi import requests as browser
+            sess = browser.Session(impersonate="chrome")
+        except ImportError:
+            sess = requests.Session()
+            sess.headers["User-Agent"] = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+        sess.get(page, timeout=10)  # picks up the site cookies
+        res = sess.post(
+            "https://www.mcxindia.com/backpage.aspx/GetOptionChain",
+            json={"Commodity": symbol, "Expiry": expiry}, timeout=12,
+            headers={"Referer": page, "X-Requested-With": "XMLHttpRequest",
+                     "Content-Type": "application/json; charset=UTF-8"})
+        if res.status_code != 200:
+            return None, f"MCX website HTTP {res.status_code}"
+        rows = ((res.json().get("d") or {}).get("Data")) or []
+        total_ce = int(sum(float(r.get("CE_OpenInterest") or 0) for r in rows))
+        total_pe = int(sum(float(r.get("PE_OpenInterest") or 0) for r in rows))
+        if not (total_ce or total_pe):
+            return None, "MCX website returned no OI"
+        return {
+            "spot_price": float(rows[0].get("UnderlyingValue") or 0),
+            "total_ce_oi": total_ce,
+            "total_pe_oi": total_pe,
+            "diff_ce_pe": total_pe - total_ce,
+            "pcr": round(total_pe / total_ce, 4) if total_ce else 0.0,
+            "source": "MCX India",
+        }, None
+    except Exception as e:
+        return None, f"MCX website: {e}"
+
+
 def _fetch_mcxlib_option_chain(symbol, expiry_iso):
     """Best-effort optional fallback using mcxlib if installed and MCX allows the request."""
     try:
@@ -1764,12 +1925,14 @@ def collect_mcx_commodities_once(target_symbols=None):
 
         oc_res = None
         err = None
-        if dhan_cfg:
-            if idx > 0:
-                time.sleep(3.1)  # Dhan optionchain rate limit: max 1 req / 3s
-            oc_res, err = _fetch_dhan_mcx_option_chain(fut_sec_id, expiry_iso, dhan_cfg)
-        else:
-            oc_res, err = _fetch_mcxlib_option_chain(sym, expiry_iso)
+        oc_res, err = _fetch_mcxindia_option_chain(sym, expiry_iso)
+        if not oc_res and dhan_cfg:
+            time.sleep(3.1)  # Dhan optionchain rate limit: max 1 req / 3s
+            oc_res, dhan_err = _fetch_dhan_mcx_option_chain(fut_sec_id, expiry_iso, dhan_cfg)
+            err = None if oc_res else f"{err}; {dhan_err}"
+        elif not oc_res:
+            oc_res, lib_err = _fetch_mcxlib_option_chain(sym, expiry_iso)
+            err = None if oc_res else f"{err}; {lib_err}"
 
         if oc_res:
             spot_val = oc_res["spot_price"]
@@ -1796,9 +1959,9 @@ def collect_mcx_commodities_once(target_symbols=None):
     if saved > 0:
         msg = f"Saved {saved}/8 MCX hourly snapshots ({hour_str} IST)"
     elif not dhan_cfg:
-        msg = "Awaiting Dhan MCX credentials (MCX India blocks direct scraping with HTTP 403)"
+        msg = f"No MCX OI ({'; '.join(errors[:1])}). Add Dhan credentials as a backup."
     else:
-        msg = f"MCX fetch returned 0 snapshots ({'; '.join(errors[:2])})"
+        msg = f"MCX fetch returned 0 snapshots ({'; '.join(errors[:2]) or 'no contract details downloaded from Dhan'}). {dhan_token_status()}"
     return saved, msg
 
 
@@ -4352,6 +4515,12 @@ def run_streamlit_ui():
                                 insert_to_sqlite(symbol, rec)
                                 insert_to_supabase(symbol, rec)
 
+                if symbol in OI_ERRORS:
+                    st.error(f"No live OI for {symbol}: {OI_ERRORS[symbol]}")
+                with st.expander("🩺 OI data source check"):
+                    if st.button("Test OI data sources", key="test_oi_sources"):
+                        st.code("\n".join(test_oi_sources(symbol)))
+
                 oi_col_cfg = get_trending_oi_column_config()
                 oi_records = {
                     exp_type: _load_records_for_view(symbol, target_date, exp_type, db_source)
@@ -4469,6 +4638,7 @@ def run_streamlit_ui():
             if mcx_mode == "Historical Data":
                 mcx_hist_date = st.date_input("Select MCX date", value=datetime.now(IST).date(), key="mcx_hist_date")
 
+            st.caption(dhan_token_status())
             if not get_dhan_secrets():
                 st.info(
                     "Live MCX Option Chain OI requires free DhanHQ Data API credentials (`client_id` & `access_token`) "
@@ -4481,6 +4651,9 @@ def run_streamlit_ui():
                 with st.spinner("Fetching MCX commodity option chain hourly snapshot..."):
                     targets = None if mcx_filter == "ALL" else [mcx_filter]
                     saved_mcx, mcx_msg = collect_mcx_commodities_once(target_symbols=targets)
+                    with COLLECTOR_STATE_LOCK:
+                        COLLECTOR_STATE["last_mcx_status"] = mcx_msg
+                        COLLECTOR_STATE["last_mcx_fetch_at"] = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
                 if saved_mcx > 0:
                     st.success(mcx_msg)
                 else:

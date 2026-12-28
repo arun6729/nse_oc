@@ -4,7 +4,9 @@ import base64
 import io
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -1828,6 +1830,16 @@ def _fetch_dhan_mcx_option_chain(fut_sec_id, expiry_iso, dhan_cfg):
 MCX_SNAPSHOT_DIR = "mcx_snapshots"
 
 
+@st.cache_resource
+def _start_virtual_display():
+    """Linux servers have no screen: start a virtual one so Chromium can run as a normal window."""
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and shutil.which("Xvfb"):
+        subprocess.Popen(["Xvfb", ":99"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.environ["DISPLAY"] = ":99"
+        time.sleep(1)
+    return True
+
+
 def _download_mcxindia_chains(expiries):
     """
     Fetch the full option chain for each {symbol: expiry_iso} through one real browser window,
@@ -1841,7 +1853,13 @@ def _download_mcxindia_chains(expiries):
             asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
         with sync_playwright() as p:
             # Visible browser moved off-screen: headless ones may be blocked
-            browser = p.chromium.launch(headless=False, args=["--window-position=-32000,-32000"])
+            _start_virtual_display()
+            options = {"headless": False, "args": ["--window-position=-32000,-32000"]}
+            if sys.platform.startswith("linux"):
+                if shutil.which("chromium"):  # installed through packages.txt
+                    options["executable_path"] = shutil.which("chromium")
+                options["headless"] = not os.environ.get("DISPLAY")
+            browser = p.chromium.launch(**options)
             try:
                 page = browser.new_page()
                 page.goto("https://www.mcxindia.com/market-data/option-chain",

@@ -7,3 +7,6 @@ yfinance>=0.2.40
 gspread>=6.0.0
 google-auth>=2.28.0
 tzdata>=2024.1
+chromium
+xvfb
+playwright

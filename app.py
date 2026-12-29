@@ -2797,7 +2797,7 @@ def _to_15m(df):
 
 def heavyweight_metrics(df, now_ist):
     """Opening 30-min candles, last completed 30-min / 60-min windows, 9 EMA and VWAP."""
-    out = {"first30": None, "last15": None, "last15_at": "", "last30": None, "last30_at": "",
+    out = {"first15": None, "first30": None, "first60": None, "last15": None, "last15_at": "", "last30": None, "last30_at": "",
            "last60": None, "last60_at": "",
            "ema9": None, "vwap": None, "close": None, "forming": set()}
     df = _to_15m(df)
@@ -2806,7 +2806,8 @@ def heavyweight_metrics(df, now_ist):
     session = df.index[-1].date()
     day = df[df.index.date == session]
 
-    for key, start, end in (("first30", dtime(9, 15), dtime(9, 45)),):
+    for key, start, end in (("first15", dtime(9, 15), dtime(9, 30)), ("first30", dtime(9, 15), dtime(9, 45)),
+                            ("first60", dtime(9, 15), dtime(10, 15))):
         part = day[(day.index.time >= start) & (day.index.time < end)]
         if not part.empty:
             out[key] = (part["close"].iloc[-1] / part["open"].iloc[0] - 1) * 100
@@ -2895,42 +2896,56 @@ def fetch_sector_intraday():
     return pd.DataFrame(results)
 
 
+def _signed(value):
+    if value is None:
+        return "--"
+    value = round(value, 2)
+    return "0.00" if value == 0 else f"{value:+.2f}".replace("-", "\u2212")
+
+
 def heatmap_html(items, now_ist):
-    boxes = []
-    for item in items:
-        m = heavyweight_metrics(fetch_candles(f"{YF_ALIAS.get(item['code'], item['code'])}.NS", "15m", "5d"), now_ist)
-        ltp = item["ltp"] or m["close"] or 0.0
+    """Sideways-bar cards: right of the centre line is a gain, left is a fall."""
+    rows = (("First 15m", "first15"), ("First 30m", "first30"), ("First 1h", "first60"),
+            ("Last 60m", "last60"), ("Last 30m", "last30"))
+    data = [(item, heavyweight_metrics(
+        fetch_candles(f"{YF_ALIAS.get(item['code'], item['code'])}.NS", "15m", "5d"), now_ist)) for item in items]
+    # one scale for every card, so bar lengths can be compared across stocks
+    scale = max([abs(m[k]) for _, m in data for _, k in rows if m[k] is not None] + [0.5])
+
+    def _colour(v):
+        return "#4B5563" if v is None or round(v, 2) == 0 else ("#15803D" if v > 0 else "#B91C1C")
+
+    cards = []
+    for item, m in data:
         chg = item["chg_pct"]
-        # Box shade follows the day's % change (full intensity at 2%).
-        alpha = 0.35 + 0.6 * min(abs(chg) / 2.0, 1.0)
-        bg = f"rgba(21,128,61,{alpha:.2f})" if chg > 0 else (
-            f"rgba(185,28,28,{alpha:.2f})" if chg < 0 else "rgba(75,85,99,0.8)")
-        title = item["name"] + (f" ({item['weight']:.2f}%)" if item["weight"] is not None else "")
-        rows = [
-            ("First 30m", _arrow_pct(m["first30"], "first30" in m["forming"])),
-            (f"Last 15min (to {m['last15_at'] or '--'})", _arrow_pct(m["last15"])),
-            (f"Last 30m (to {m['last30_at'] or '--'})", _arrow_pct(m["last30"])),
-            (f"Last 60m (to {m['last60_at'] or '--'})", _arrow_pct(m["last60"])),
-            ("9 EMA (15m)", _arrow_level(ltp, m["ema9"])),
-            ("VWAP (15m)", _arrow_level(ltp, m["vwap"])),
-        ]
-        body = "".join(
-            '<div style="display:flex;justify-content:space-between;gap:8px;background:#FFFFFF;'
-            'color:#111827;padding:4px 8px;font-size:15px;font-weight:800;">'
-            f'<span>{label}</span><b style="font-weight:900;color:'
-            f'{"#15803D" if value.startswith("▲") else "#B91C1C" if value.startswith("▼") else "#374151"};">'
-            f'{value}</b></div>'
-            for label, value in rows
+        body = ""
+        for label, key in rows:
+            v = m[key]
+            bar = ""
+            if v is not None:
+                side = "left:50%;" if v >= 0 else "right:50%;"
+                bar = (f'<span style="position:absolute;top:0;bottom:0;{side}width:{abs(v) / scale * 50:.1f}%;'
+                       f'min-width:1px;background:{_colour(v)};"></span>')
+            mark = "*" if key in m["forming"] else ""
+            body += (
+                '<div style="display:grid;grid-template-columns:72px 1fr 56px;align-items:center;gap:8px;'
+                f'font-size:13px;line-height:24px;"><span style="color:#4B5563;">{label}</span>'
+                f'<span style="position:relative;height:13px;">{bar}</span>'
+                f'<span style="text-align:right;font-weight:600;color:{_colour(v)};">{_signed(v)}{mark}</span></div>'
+            )
+        weight = "" if item["weight"] is None else (
+            f' <span style="font-size:12px;font-weight:600;color:#6B7280;">({item["weight"]:.2f}%)</span>')
+        cards.append(
+            '<div style="background:#FFFFFF;border:1px solid #D1D5DB;border-top:4px solid #D1D5DB;'
+            'border-radius:10px;padding:14px;color:#111827;">'
+            f'<div style="font-size:15px;font-weight:800;">{item["name"]}{weight}</div>'
+            f'<div style="font-size:28px;font-weight:900;margin:6px 0 10px;color:{_colour(chg)};">'
+            f'{_signed(chg)}%</div>{body}</div>'
         )
-        price = f"₹{ltp:,.2f}" if ltp else "₹ --"
-        boxes.append(
-            f'<div style="background:{bg};border-radius:10px;padding:12px;color:#FFFFFF;">'
-            f'<div style="font-size:20px;font-weight:900;">{title}</div>'
-            f'<div style="font-size:26px;font-weight:900;margin:2px 0 8px;">{price} '
-            f'<span style="font-size:16px;font-weight:800;">({chg:+.2f}%)</span></div>{body}</div>'
-        )
-    return ('<div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));'
-            f'gap:12px;margin-bottom:6px;">{"".join(boxes)}</div>')
+    return ('<div style="color:#6B7280;font-size:13px;margin-bottom:10px;">Right of the line is a gain, '
+            'left is a fall. All values in %. * = window still forming.</div>'
+            '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(max(230px,calc(25% - 12px)),1fr));'
+            f'gap:12px;margin-bottom:6px;">{"".join(cards)}</div>')
 
 
 # India VIX monitor
@@ -3789,7 +3804,15 @@ def render_nifty_candle_dot():
     dots = candle_dots(df[df.index.date == session])
     now_ist = datetime.now(IST)
     first = datetime.combine(session, dtime(9, 15))
-    cells = ""
+    points = []
+    for r in fetch_historical_data("NIFTY", session.strftime("%Y-%m-%d"), expiry_type="current_week"):
+        try:
+            hh, mm = str(r["time"]).split(":")[:2]
+            if float(r["pcr"]) > 0:
+                points.append((int(hh) * 60 + int(mm), float(r["pcr"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    cells, prev_pcr = "", None
     for i in range(DOT_SLOTS):
         at = first + timedelta(minutes=15 * i)
         hit = dots.get(at.time())
@@ -3803,13 +3826,26 @@ def render_nifty_candle_dot():
             if forming:
                 style = style.replace("solid transparent", "solid #111827")
             tip = f"{at:%H:%M}: {kind}, {streak} in a row" + (" (still forming)" if forming else "")
+        pcr = None
+        if at <= now_ist.replace(tzinfo=None):
+            pcr = pcr_at(points, at.time(), tolerance=7)
+        pcr_text, pcr_colour = "--", "#94A3B8"
+        if pcr is not None:
+            pcr_text, pcr_colour = f"{pcr:.2f}", "#475569"
+            if prev_pcr is not None and round(pcr, 2) != round(prev_pcr, 2):
+                up = pcr > prev_pcr
+                pcr_text = ("\u25b2" if up else "\u25bc") + pcr_text
+                pcr_colour = "#15803D" if up else "#B91C1C"
+            prev_pcr = pcr
         cells += (
             f'<div title="{tip}" style="display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0;">'
             f'<span style="width:100%;max-width:56px;aspect-ratio:1;border-radius:50%;box-sizing:border-box;{style}"></span>'
-            f'<span style="font-size:12px;font-weight:700;color:#475569;white-space:nowrap;">{at:%H:%M}</span></div>'
+            f'<span style="font-size:12px;font-weight:700;color:#475569;white-space:nowrap;">{at:%H:%M}</span>'
+            f'<span style="font-size:12px;font-weight:800;color:{pcr_colour};white-space:nowrap;">{pcr_text}</span></div>'
         )
     st.markdown(
         f'<div style="{TABLE_BOX}margin:6px 0 12px;padding:12px 14px;color:#111827;"><b>NIFTY 50 — 15-min candles, {session:%d-%b}</b>'
+        f'<span style="font-size:12px;color:#6B7280;"> · PCR below each time (▲▼ vs previous reading)</span>'
         f'<div style="overflow-x:auto;"><div style="display:grid;grid-template-columns:repeat({DOT_SLOTS},minmax(0,1fr));'
         f'column-gap:6px;min-width:900px;margin-top:12px;">{cells}</div></div></div>',
         unsafe_allow_html=True)

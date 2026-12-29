@@ -3795,6 +3795,144 @@ def candle_dots(day):
     return out
 
 
+VWAP_SIGNAL_MINUTES = 30      # candle size for the VWAP BUY / SELL / WAIT signal
+VWAP_BAND_PCT = 0.05          # within this % of VWAP counts as "in between" (WAIT)
+TREND_COLOURS = {"green": ("#15803D", "#DCFCE7"), "red": ("#B91C1C", "#FEE2E2"),
+                 "yellow": ("#854D0E", "#FEF9C3")}
+
+
+def _session_candles(df15, minutes):
+    """Join 15-min candles into `minutes` candles that restart at 09:15 every day."""
+    slot = (df15.index.hour * 60 + df15.index.minute - 555) // minutes
+    start = df15.index.normalize() + pd.to_timedelta(555 + slot * minutes, unit="min")
+    return df15.groupby(start).agg({"open": "first", "high": "max", "low": "min", "close": "last"})
+
+
+def nifty_trend_data(df15, volume, now_ist):
+    """7/30 EMA position on 3h and 45m, plus the VWAP signal and crossover warning."""
+    df15 = df15[(df15.index.time >= dtime(9, 15)) & (df15.index.time < dtime(15, 30))]
+    if df15.empty:
+        return None
+    price = float(df15["close"].iloc[-1])
+    out = {"price": price, "ema": [], "signal": None}
+    for label, minutes in (("3 hour", 180), ("45 min", 45)):
+        close = _session_candles(df15, minutes)["close"]
+        ema7, ema30 = (float(close.ewm(span=n, adjust=False).mean().iloc[-1]) for n in (7, 30))
+        if price > max(ema7, ema30):
+            status = ("Above both EMAs", "green")
+        elif price < min(ema7, ema30):
+            status = ("Below both EMAs", "red")
+        else:
+            status = ("In between EMAs", "yellow")
+        out["ema"].append((label, ema7, ema30, status))
+
+    # The index itself has no volume, so NIFTYBEES ETF volume is used as the weight
+    session = df15.index[-1].date()
+    day = df15[df15.index.date == session]
+    vol = volume.reindex(day.index).fillna(0)
+    typical = (day["high"] + day["low"] + day["close"]) / 3
+    vwap = (typical * vol).cumsum() / vol.cumsum().replace(0, float("nan"))
+    bars = _session_candles(day, VWAP_SIGNAL_MINUTES)
+    step = timedelta(minutes=VWAP_SIGNAL_MINUTES)
+    session_end = bars.index[0].replace(hour=15, minute=30)
+    done = []  # (candle end, close, vwap at that close)
+    for start, bar in bars.iterrows():
+        end = min(start + step, session_end)
+        level = vwap[(vwap.index >= start) & (vwap.index < start + step)].dropna()
+        if end <= now_ist and not level.empty:
+            done.append((end, float(bar["close"]), float(level.iloc[-1])))
+    if not done:
+        return out
+    end, close, level = done[-1]
+    gap = (close / level - 1) * 100
+    if gap > VWAP_BAND_PCT:
+        signal = ("BUY", "green")
+    elif gap < -VWAP_BAND_PCT:
+        signal = ("SELL", "red")
+    else:
+        signal = ("WAIT", "yellow")
+    sides = [(e, c >= v) for e, c, v in done]
+    switches = [(e, above) for (_, prev), (e, above) in zip(sides, sides[1:]) if above != prev]
+    out.update(signal=signal, vwap=level, close=close, gap=gap, at=end,
+               switch=switches[-1] if switches else None)
+    return out
+
+
+def render_nifty_trend_table():
+    st.markdown("#### 🚦 NIFTY 50 Trend & VWAP Signal")
+    df15 = _to_15m(fetch_candles("^NSEI", "15m", "60d"))
+    bees = _to_15m(fetch_candles("NIFTYBEES.NS", "15m", "60d"))
+    now_ist = datetime.now(IST)
+    data = None if df15.empty else nifty_trend_data(df15, bees["volume"] if not bees.empty else pd.Series(dtype=float), now_ist)
+    if not data:
+        st.info("NIFTY 50 candles are unavailable right now.")
+        return
+
+    st.markdown(nifty_trend_cards_html(data), unsafe_allow_html=True)
+    st.caption(f"Latest 15-min candle starts {df15.index[-1]:%d-%b %H:%M} (Yahoo, may be delayed). "
+               "VWAP is estimated using NIFTYBEES volume, so it can differ from your futures chart.")
+
+
+def nifty_trend_cards_html(data):
+    """Sideways-bar cards: a bar to the right means NIFTY spot is above that level."""
+    spot = data["price"]
+    groups = [(f"{label} EMA", [("7 EMA", e7), ("30 EMA", e30)], colour)
+              for label, e7, e30, (_, colour) in data["ema"]]
+    if data["signal"]:
+        above = spot - data["vwap"]
+        band = data["vwap"] * VWAP_BAND_PCT / 100
+        colour = "green" if above > band else ("red" if above < -band else "yellow")
+        groups.append((f"{VWAP_SIGNAL_MINUTES} min VWAP", [("VWAP", data["vwap"])], colour))
+
+    def _gap(level):
+        return (spot / level - 1) * 100
+
+    scale = max([abs(_gap(v)) for _, levels, _ in groups for _, v in levels] + [0.5])
+    tone = lambda up: "#15803D" if up else "#B91C1C"
+    border = {"green": "#15803D", "red": "#B91C1C", "yellow": "#EAB308"}
+
+    cards = ""
+    for title, levels, colour in groups:
+        body = ""
+        for label, level in levels:
+            gap, up = _gap(level), spot >= level
+            side = "left:50%;" if up else "right:50%;"
+            body += (
+                '<div style="display:grid;grid-template-columns:56px 1fr 104px;align-items:center;gap:8px;'
+                f'font-size:13px;line-height:26px;"><span style="color:#4B5563;">{label}</span>'
+                f'<span style="position:relative;height:13px;"><span style="position:absolute;top:0;bottom:0;{side}'
+                f'width:{abs(gap) / scale * 50:.1f}%;min-width:1px;background:{tone(up)};"></span></span>'
+                f'<span style="text-align:right;font-weight:700;color:{tone(up)};">'
+                f'{level:,.2f} {"▲" if up else "▼"}</span></div>'
+            )
+        main_label, main_level = levels[-1]
+        main = _gap(main_level)
+        cards += (
+            f'<div style="background:#FFFFFF;border:1px solid #D1D5DB;border-top:6px solid {border[colour]};'
+            'border-radius:10px;padding:14px;color:#111827;">'
+            f'<div style="font-size:15px;font-weight:800;">{title}</div>'
+            f'<div style="margin:6px 0 10px;"><span style="font-size:28px;font-weight:900;color:{tone(main >= 0)};">'
+            f'{main:+.2f}%</span> <span style="font-size:12px;color:#6B7280;">vs {main_label}</span></div>{body}</div>'
+        )
+
+    warning = ""
+    if data["signal"] and data["switch"]:
+        when, above = data["switch"]
+        move = "below to ABOVE" if above else "above to BELOW"
+        text = f"NIFTY closed from {move} VWAP at {when:%H:%M}"
+        if when == data["at"]:  # the latest completed candle is the one that switched
+            bg = "#DCFCE7" if above else "#FEE2E2"
+            warning = (f'<div style="border:3px solid {tone(above)};background:{bg};color:{tone(above)};'
+                       f'border-radius:12px;padding:12px;margin:8px 0;font-size:18px;font-weight:900;">⚠️ WARNING: {text}</div>')
+        else:
+            warning = f'<div style="margin:6px 2px;color:#475569;">Last VWAP switch: {text}</div>'
+
+    note = (f'<div style="color:#6B7280;font-size:13px;margin-bottom:10px;">NIFTY 50 spot <b>{spot:,.2f}</b>. '
+            'Bar right of the line: spot is above the level. Card top: green above, red below, yellow in between.</div>')
+    return (warning + note + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));'
+            f'gap:12px;margin-bottom:6px;">{cards}</div>')
+
+
 def render_nifty_candle_dot():
     """One dot per Nifty 50 15-min candle of the latest session."""
     df = _to_15m(fetch_candles("^NSEI", "15m", "5d"))
@@ -4672,6 +4810,8 @@ def run_streamlit_ui():
                             row_height=38,
                             alt=f"{heading} for {symbol} on {target_date}",
                         )
+
+                render_nifty_trend_table()
 
                 render_copy_snapshot(copy_slot, symbol, data_mode, snap)
 

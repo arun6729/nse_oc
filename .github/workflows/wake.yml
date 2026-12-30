@@ -1,0 +1,40 @@
+name: Wake dashboard
+on:
+  workflow_dispatch:        # "Run workflow" button, for testing
+  schedule:                 # times are UTC; IST = UTC + 5:30
+    - cron: "47 0 * * 1-5"  # 06:17 IST
+    - cron: "17 2 * * 1-5"  # 07:47 IST
+    - cron: "17 3 * * 1-5"  # 08:47 IST
+    - cron: "47 5 * * 1-5"  # 11:17 IST
+    - cron: "17 8 * * 1-5"  # 13:47 IST
+    - cron: "17 10 * * 1-5" # 15:47 IST
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install playwright && playwright install --with-deps chromium
+      - name: Open the app and wake it if asleep
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          python - <<'PY'
+          import os
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              page = p.chromium.launch().new_page()
+              page.goto(os.environ["APP_URL"], wait_until="domcontentloaded", timeout=90000)
+              page.wait_for_timeout(15000)
+              button = page.get_by_role("button", name="get this app back up")
+              if button.count():
+                  button.first.click()
+                  print("App was asleep; wake-up clicked")
+                  page.wait_for_timeout(180000)
+              else:
+                  print("App was already awake")
+              page.wait_for_timeout(60000)  # stay long enough for the app script to run
+              print("Page title:", page.title())
+          PY

@@ -999,6 +999,34 @@ def _extract_groww_expiry_dates(oc_json):
     return sorted(set(candidates))
 
 
+ATM_STRIKES_EACH_SIDE = 10  # NIFTY current week: strikes counted on each side of spot
+
+
+def _near_spot_oi(rows, spot):
+    """
+    (CE OI, PE OI) summed over the 10 strikes above spot and the 10 at or below it.
+    rows: (strike, ce_oi, pe_oi). Returns (0, 0) when spot is unknown, so that a
+    full-chain total is never saved by mistake.
+    """
+    spot = float(spot or 0) or float(get_live_stock_quote("NIFTY").get("ltp", 0) or 0)
+    if spot <= 0:
+        return 0, 0
+    rows = sorted(rows)
+    below = [r for r in rows if r[0] <= spot][-ATM_STRIKES_EACH_SIDE:]
+    above = [r for r in rows if r[0] > spot][:ATM_STRIKES_EACH_SIDE]
+    return sum(r[1] for r in below + above), sum(r[2] for r in below + above)
+
+
+def _groww_near_spot_oi(oc_json):
+    rows = []
+    for row in oc_json.get("optionChain", {}).get("optionChains", []):
+        strike = float(row.get("strikePrice") or 0)
+        strike = strike / 100 if strike > 500000 else strike  # Groww may send paise
+        ce, pe = (int((row.get(k) or {}).get("openInterest", 0) or 0) for k in ("callOption", "putOption"))
+        rows.append((strike, ce, pe))
+    return _near_spot_oi(rows, 0)
+
+
 def _sum_groww_oi(oc_json):
     chains = oc_json.get("optionChain", {}).get("optionChains", []) if isinstance(oc_json, dict) else []
     total_ce = 0
@@ -1079,6 +1107,8 @@ def _fetch_nse_all_expiries_oi(symbol):
         }
 
         totals_by_raw = {}
+        near_raw = date_to_raw.get(selected["current_week"])
+        near_totals = (0, 0)
         for raw_exp in sorted(needed_raws):
             v3_url = (
                 f"https://www.nseindia.com/api/option-chain-v3"
@@ -1089,6 +1119,13 @@ def _fetch_nse_all_expiries_oi(symbol):
                 continue
             payload = r_v3.json() or {}
             records = payload.get("records", {})
+            if symbol.upper() == "NIFTY" and raw_exp == near_raw:
+                near_totals = _near_spot_oi(
+                    [(float(i["strikePrice"]),
+                      int((i.get("CE") or {}).get("openInterest", 0) or 0),
+                      int((i.get("PE") or {}).get("openInterest", 0) or 0))
+                     for i in records.get("data", [])],
+                    records.get("underlyingValue"))
             ce_oi = 0
             pe_oi = 0
             for item in records.get("data", []):
@@ -1109,6 +1146,10 @@ def _fetch_nse_all_expiries_oi(symbol):
             if raw_exp not in totals_by_raw:
                 continue
             ce_oi, pe_oi = totals_by_raw[raw_exp]
+            if symbol.upper() == "NIFTY" and exp_type == "current_week":
+                ce_oi, pe_oi = near_totals
+                if not (ce_oi or pe_oi):
+                    continue
             pcr = round(pe_oi / ce_oi, 4) if ce_oi > 0 else 0.0
             out[exp_type] = {
                 "expiry_date": exp_date.strftime("%Y-%m-%d"),
@@ -1165,7 +1206,8 @@ def _fetch_multi_expiry_public(symbol):
     exp_dates = _extract_groww_expiry_dates(latest_json)
     selected = _select_three_expiries(exp_dates)
     if not selected["current_week"]:
-        ce_oi, pe_oi = _sum_groww_oi(latest_json)
+        near = symbol.upper() == "NIFTY"
+        ce_oi, pe_oi = (_groww_near_spot_oi if near else _sum_groww_oi)(latest_json)
         return {
             "current_week": {
                 "expiry_date": "Latest",
@@ -1188,6 +1230,8 @@ def _fetch_multi_expiry_public(symbol):
             if d is not None and d.strftime("%Y-%m-%d") not in cache_by_iso
         }
     )
+
+    near_totals = _groww_near_spot_oi(latest_json) if symbol.upper() == "NIFTY" else None
 
     debug_notes = []
     for iso in needed_isos:
@@ -1214,6 +1258,10 @@ def _fetch_multi_expiry_public(symbol):
         if iso not in cache_by_iso:
             continue
         ce_oi, pe_oi = cache_by_iso[iso]
+        if near_totals and exp_type == "current_week":
+            ce_oi, pe_oi = near_totals
+            if not (ce_oi or pe_oi):
+                continue
         result[exp_type] = {
             "expiry_date": iso,
             "total_ce_oi": ce_oi,
@@ -1405,12 +1453,21 @@ def _fetch_dhan_index_oi(symbol):
             dates = [_parse_date_flexible(d) for d in _dhan_post("optionchain/expirylist", base, cfg)]
             selected = _select_three_expiries([d for d in dates if d])
             totals, out = {}, {}
+            near_totals = (0, 0)
             for exp in sorted({d for d in selected.values() if d}):
                 time.sleep(3.1)  # Dhan allows one option-chain request every 3 seconds
-                chain = _dhan_post("optionchain", {**base, "Expiry": exp.isoformat()}, cfg)["oc"].values()
+                data = _dhan_post("optionchain", {**base, "Expiry": exp.isoformat()}, cfg)
+                chain = data["oc"].values()
+                if symbol.upper() == "NIFTY" and exp == selected["current_week"]:
+                    near_totals = _near_spot_oi(
+                        [(float(k), *(int((n.get(t) or {}).get("oi") or 0) for t in ("ce", "pe")))
+                         for k, n in data["oc"].items()],
+                        data.get("last_price"))
                 totals[exp] = tuple(sum(int((n.get(k) or {}).get("oi") or 0) for n in chain) for k in ("ce", "pe"))
             for exp_type, exp in selected.items():
                 ce, pe = totals.get(exp, (0, 0))
+                if symbol.upper() == "NIFTY" and exp_type == "current_week":
+                    ce, pe = near_totals
                 if ce or pe:
                     out[exp_type] = {"expiry_date": exp.isoformat(), "total_ce_oi": ce, "total_pe_oi": pe,
                                      "diff_oi": pe - ce, "pcr": round(pe / ce, 4) if ce else 0.0}

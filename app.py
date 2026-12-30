@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -2661,6 +2662,171 @@ def collect_all_indices_once():
     return saved_count
 
 
+# ---------------------------------------------------------------------------
+# Top 3 change in OI (CE / PE) - previous vs current status
+# ---------------------------------------------------------------------------
+TOP3_SLOT_MINUTES = 15  # "previous" is the last reading of the earlier 15-min slot
+
+
+def _top3(changes):
+    """Three biggest OI additions from {strike: change} as [[strike, change], ...]."""
+    ranked = sorted((kv for kv in changes.items() if kv[1] > 0), key=lambda kv: kv[1], reverse=True)
+    return [[k, v] for k, v in ranked[:3]]
+
+
+def _strike_changes_nse(symbol):
+    sess = _get_nse_session()
+    info_url = f"https://www.nseindia.com/api/option-chain-contract-info?symbol={symbol}"
+    res = sess.get(info_url, timeout=10)
+    if res.status_code in (401, 403):
+        sess = _get_nse_session(force_refresh=True)
+        res = sess.get(info_url, timeout=10)
+    raw = {_parse_date_flexible(r): r for r in res.json().get("expiryDates", [])}
+    expiry = _select_three_expiries([d for d in raw if d])["current_week"]
+    url = f"https://www.nseindia.com/api/option-chain-v3?type=Indices&symbol={symbol}&expiry={raw[expiry]}"
+    ce, pe = {}, {}
+    for item in sess.get(url, timeout=10).json()["records"]["data"]:
+        for key, out in (("CE", ce), ("PE", pe)):
+            leg = item.get(key) or {}
+            if "changeinOpenInterest" in leg:
+                out[float(item["strikePrice"])] = int(leg["changeinOpenInterest"] or 0)
+    return expiry, ce, pe
+
+
+def _strike_changes_dhan(symbol):
+    cfg, scrip = get_dhan_secrets(), DHAN_INDEX_IDS.get(symbol)
+    if not cfg or not scrip:
+        raise RuntimeError("Dhan credentials not set")
+    with DHAN_OI_LOCK:
+        base = {"UnderlyingScrip": scrip, "UnderlyingSeg": "IDX_I"}
+        dates = [_parse_date_flexible(d) for d in _dhan_post("optionchain/expirylist", base, cfg)]
+        expiry = _select_three_expiries([d for d in dates if d])["current_week"]
+        time.sleep(3.1)
+        chain = _dhan_post("optionchain", {**base, "Expiry": expiry.isoformat()}, cfg)["oc"]
+    ce, pe = {}, {}
+    for strike, node in chain.items():
+        for key, out in (("ce", ce), ("pe", pe)):
+            leg = node.get(key) or {}
+            if "previous_oi" in leg:
+                out[float(strike)] = int(leg.get("oi") or 0) - int(leg.get("previous_oi") or 0)
+    return expiry, ce, pe
+
+
+def _strike_changes_groww(symbol):
+    data, err = _fetch_groww_oc_with_err(symbol)
+    if not data:
+        raise RuntimeError(err)
+    ce, pe = {}, {}
+    for row in data["optionChain"]["optionChains"]:
+        strike = float(row.get("strikePrice") or 0)
+        strike = strike / 100 if strike > 500000 else strike  # Groww may send paise
+        for key, out in (("callOption", ce), ("putOption", pe)):
+            leg = row.get(key) or {}
+            if "openInterest" in leg and "prevOpenInterest" in leg:
+                out[strike] = int(leg["openInterest"] or 0) - int(leg["prevOpenInterest"] or 0)
+    return _extract_groww_active_expiry(data), ce, pe
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def capture_top3_oi(symbol):
+    """Fetch the current-week top 3, save it for this time slot, and return an error text or None."""
+    now = datetime.now(IST)
+    if not is_market_open(now)[0]:
+        return None
+    errors = []
+    for name, fetch in (("NSE", _strike_changes_nse), ("Dhan", _strike_changes_dhan), ("Groww", _strike_changes_groww)):
+        try:
+            expiry, ce, pe = fetch(symbol)
+            snap = {"ce": _top3(ce), "pe": _top3(pe), "time": now.strftime("%H:%M"),
+                    "expiry": str(expiry), "source": name}
+            if not (snap["ce"] or snap["pe"]):
+                errors.append(f"{name}: no change in OI")
+                continue
+            slot = (now.hour * 60 + now.minute) // TOP3_SLOT_MINUTES
+            with closing(sqlite3.connect(DB_FILE, timeout=15)) as conn, conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS top3_oi (date TEXT, symbol TEXT, slot INTEGER, "
+                             "payload TEXT, PRIMARY KEY (date, symbol, slot))")
+                conn.execute("INSERT OR REPLACE INTO top3_oi VALUES (?,?,?,?)",
+                             (now.strftime("%Y-%m-%d"), symbol, slot, json.dumps(snap)))
+            return None
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+    return "; ".join(errors)
+
+
+def load_top3_oi(symbol, date_str):
+    """(previous, current) snapshots for the day; either can be None."""
+    try:
+        with closing(sqlite3.connect(DB_FILE, timeout=15)) as conn:
+            rows = conn.execute("SELECT payload FROM top3_oi WHERE date=? AND symbol=? ORDER BY slot DESC LIMIT 2",
+                                (date_str, symbol)).fetchall()
+    except sqlite3.Error:
+        rows = []
+    snaps = [json.loads(r[0]) for r in rows] + [None, None]
+    return snaps[1], snaps[0]
+
+
+def changed_strikes(previous, current):
+    """New entrants; if nobody is new, the strikes that swapped places."""
+    before = [k for k, _ in previous]
+    now = [k for k, _ in current]
+    if not before:
+        return set()
+    new = set(now) - set(before)
+    return new or {k for i, k in enumerate(now) if before.index(k) != i}
+
+
+def _indian_number(value):
+    text = str(abs(int(value)))
+    head, tail = text[:-3], text[-3:]
+    while head:
+        head, tail = head[:-2], head[-2:] + "," + tail
+    return ("-" if value < 0 else "") + tail
+
+
+def top3_oi_html(previous, current):
+    cell = "border:1px solid #9CA3AF;padding:6px 10px;text-align:right;white-space:nowrap;"
+
+    def _table(title, snap, marks):
+        head = "".join(f'<th style="{cell}text-align:left;">{h}</th>'
+                       for h in ("Value", "Strike", "Position", "strike", "value"))
+        body = ""
+        for i in range(3):
+            tds = f'<td style="{cell}">{i + 1}</td>'
+            for side in ("ce", "pe"):
+                rows = snap[side] if snap else []
+                strike, value = rows[i] if i < len(rows) else (None, None)
+                mark = "background:#FDE047;font-weight:800;" if strike in marks.get(side, ()) else ""
+                a = f'<td style="{cell}{mark}">{"--" if strike is None else f"{strike:g}"}</td>'
+                b = f'<td style="{cell}{mark}">{"--" if value is None else _indian_number(value)}</td>'
+                tds = b + a + tds if side == "ce" else tds + a + b
+            body += f"<tr>{tds}</tr>"
+        stamp = f" ({snap['time']})" if snap else ""
+        return ('<table style="flex:1;min-width:420px;border-collapse:collapse;font-size:14px;">'
+                f'<tr><th colspan="5" style="{cell}text-align:center;">{title}{stamp}</th></tr>'
+                f"<tr>{head}</tr>{body}</table>")
+
+    marks = {}
+    if previous and current:
+        marks = {side: changed_strikes(previous[side], current[side]) for side in ("ce", "pe")}
+    return ('<div style="display:flex;gap:28px;flex-wrap:wrap;overflow-x:auto;">'
+            + _table("Previous Status", previous, {}) + _table("Current Status", current, marks) + "</div>")
+
+
+def render_top3_oi_table(symbol, date_str, live):
+    st.markdown(f"### 🎯 Top 3 Change in OI: CE (left) and PE (right), {symbol}")
+    error = capture_top3_oi(symbol) if live else None
+    previous, current = load_top3_oi(symbol, date_str)
+    if not current:
+        st.info(f"No strike-wise reading saved yet. {error or 'It is captured during market hours.'}")
+        return
+    st.markdown(top3_oi_html(previous, current), unsafe_allow_html=True)
+    if error:
+        st.warning(f"Showing the last saved reading. {error}")
+    st.caption(f"Current week expiry {current['expiry']}, change in OI for the day, source {current['source']}. "
+               "Yellow = new in the top 3 (or changed place when no strike is new).")
+
+
 def _background_collector_loop():
     while True:
         with COLLECTOR_STATE_LOCK:
@@ -2680,6 +2846,7 @@ def _background_collector_loop():
                 status_msg = f"Saved {saved} multi-expiry snapshots at {now_ist.strftime('%H:%M:%S')} IST"
             except Exception as e:
                 status_msg = f"Fetch error: {e}"
+            capture_top3_oi("NIFTY")
 
             with COLLECTOR_STATE_LOCK:
                 COLLECTOR_STATE["last_fetch_at"] = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
@@ -4812,6 +4979,7 @@ def run_streamlit_ui():
                         )
 
                 render_nifty_trend_table()
+                render_top3_oi_table(symbol, target_date, data_mode == "Live Data")
 
                 render_copy_snapshot(copy_slot, symbol, data_mode, snap)
 

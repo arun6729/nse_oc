@@ -13,12 +13,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from datetime import date, datetime, time as dtime, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+
+import ml_logger
 
 try:
     import yfinance as yf
@@ -4794,6 +4797,32 @@ def render_copy_snapshot(slot, symbol, data_mode, sections, header=None):
             st.code(text, language=None, wrap_lines=True)
 
 
+def start_ml_logger():
+    """Log one numeric row per 5-min candle for later model training (see ml_logger.py)."""
+    ml_logger.start(SimpleNamespace(
+        is_market_open=is_market_open, fetch_week_chain=fetch_week_chain,
+        fetch_from_sqlite_historical=fetch_from_sqlite_historical,
+        fetch_all_advance_declines=fetch_all_advance_declines,
+        get_google_sheets_secrets=get_google_sheets_secrets, get_gspread_client=_get_gspread_client))
+
+
+def render_ml_logger_status():
+    st.markdown("---")
+    st.subheader("ML row logger")
+    rows = ml_logger.load_rows()
+    live = rows[rows["source"] == "live"]
+    st.caption(f"**Live rows:** {len(live)} over {live['ts'].str[:10].nunique()} sessions "
+               f"(+{len(rows) - len(live)} backfilled)")
+    st.caption(f"**Status:** {ml_logger.STATE['status']}")
+    st.caption(f"**Labels:** {ml_logger.STATE['label_status']}")
+    if st.button("Backfill ~60 days of prices", width="stretch"):
+        with st.spinner("Downloading past candles..."):
+            st.success(f"Added {ml_logger.backfill()} rows.")
+    if len(rows):
+        st.download_button("Download data (CSV)", ml_logger.dataset().to_csv(index=False),
+                           "ml_dataset.csv", "text/csv")
+
+
 # ---------------------------------------------------------------------------
 # Streamlit UI
 # ---------------------------------------------------------------------------
@@ -4881,6 +4910,7 @@ def run_streamlit_ui():
     # Ensure background collector thread is running continuously in this server process
     start_background_collector()
     start_vix_monitor()
+    start_ml_logger()
 
     # Sidebar
     with st.sidebar:
@@ -5035,6 +5065,7 @@ def run_streamlit_ui():
         st.caption(f"**MCX info:** {c_state['last_mcx_status']}")
         st.caption(f"**Last GSheet sync:** {c_state['last_gsheet_sync_at'] or 'Pending'}")
         st.caption(f"**GSheet info:** {c_state['last_gsheet_status']}")
+        render_ml_logger_status()
 
     # Top Title & Page Tabs
     st.title("NSE & MCX Options Trending OI Analytics", icon=":material/analytics:", anchor=False)
@@ -5380,6 +5411,7 @@ def run_streamlit_ui():
 def run_cli_collector():
     """Headless mode: python app.py --collector"""
     print(f"[{datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S IST')}] Starting headless NSE OI collector & Google Sheets sync...")
+    start_ml_logger()
     _background_collector_loop()
 
 

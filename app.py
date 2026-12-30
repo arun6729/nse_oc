@@ -2554,6 +2554,19 @@ def _get_gspread_client(gs_cfg):
         return None, str(e)
 
 
+def _sheet_row(row):
+    """Sheets returns typed dates and times as serial numbers: turn them back into text."""
+    row = list(row[:6])
+    if isinstance(row[0], (int, float)):
+        row[0] = (datetime(1899, 12, 30) + timedelta(days=row[0])).strftime("%Y-%m-%d")
+    if isinstance(row[1], (int, float)):
+        secs = round((row[1] % 1) * 86400)
+        row[1] = f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+    if isinstance(row[5], (int, float)):
+        row[5] = (datetime(1899, 12, 30) + timedelta(days=row[5])).strftime("%Y-%m-%d")
+    return [str(row[0]), str(row[1]), *row[2:]]
+
+
 def sync_tables_to_gsheets(symbol=None, date_str=None, timeframe=None):
     """
     Sync the 3 Trending OI tables (Current Week, Next Week, Current Month)
@@ -2587,15 +2600,13 @@ def sync_tables_to_gsheets(symbol=None, date_str=None, timeframe=None):
             ws = spreadsheet.add_worksheet(title=tab_name, rows=300, cols=10)
 
         headers = ["Date", "Time", "Total CE OI", "Total PE OI", "Diff in OI", "Expiry Date"]
+        try:  # never overwrite the tab if what is already there cannot be read
+            saved = ws.get(value_render_option="UNFORMATTED_VALUE")
+        except Exception as e:
+            return False, f"Could not read {tab_name}, so nothing was written: {e}"
         existing_rows = []
-        try:
-            all_vals = ws.get_all_values()
-            if all_vals and len(all_vals) > 1:
-                has_date_col = (all_vals[0][0].strip().lower() == "date")
-                if has_date_col:
-                    existing_rows = [r for r in all_vals[1:] if len(r) >= 6 and str(r[0]).strip() != target_date]
-        except Exception:
-            existing_rows = []
+        if saved and str(saved[0][0]).strip().lower() == "date":
+            existing_rows = [_sheet_row(r) for r in saved[1:] if len(r) >= 6]
 
         today_rows = []
         for _, r in df_table.iterrows():
@@ -2612,12 +2623,14 @@ def sync_tables_to_gsheets(symbol=None, date_str=None, timeframe=None):
                 ]
             )
 
-        combined_rows = existing_rows + today_rows
-        combined_rows.sort(key=lambda row: (str(row[0]), str(row[1])))
-        rows_values = [headers] + combined_rows
+        # merge by date and time: after a restart, readings saved earlier today are kept
+        merged = {(row[0], row[1]): row for row in existing_rows + today_rows}
+        rows_values = [headers] + [merged[key] for key in sorted(merged)]
+        blanks = [[""] * 6] * max(0, len(saved) - len(rows_values))
 
-        ws.clear()
-        ws.update(range_name="A1", values=rows_values, value_input_option="USER_ENTERED")
+        if ws.row_count < len(rows_values) + len(blanks):
+            ws.resize(rows=len(rows_values) + 200)
+        ws.update(range_name="A1", values=rows_values + blanks, value_input_option="USER_ENTERED")
 
         # Format header & color-code Diff in OI cells (Column E)
         format_requests = [
@@ -2898,6 +2911,74 @@ def render_top3_oi_table(symbol, date_str, live):
                "-- = no reading was saved at that time.")
 
 
+# ---------------------------------------------------------------------------
+# NIFTY agent (nifty_agent.py) running inside the app
+# ---------------------------------------------------------------------------
+AGENT_TAB = "Agent Log"
+
+
+def _save_agent_row(result):
+    """One row per candle in the Google Sheet, which survives app restarts."""
+    cfg = get_google_sheets_secrets()
+    if not cfg:
+        return "Not saved: Google Sheets is not configured."
+    client, err = _get_gspread_client(cfg)
+    if err:
+        return f"Not saved: {err}"
+    try:
+        book = client.open_by_key(cfg["spreadsheet_id"])
+        try:
+            ws = book.worksheet(AGENT_TAB)
+        except gspread.WorksheetNotFound:
+            ws = book.add_worksheet(title=AGENT_TAB, rows=1000, cols=6)
+            ws.append_row(["Candle", "Bull", "Bear", "Sideways", "Ideas", "Details"])
+        stamp = f"{result['time']:%Y-%m-%d %H:%M}"
+        if stamp not in ws.col_values(1)[-5:]:
+            ideas = "; ".join(f"{t['side']} {t['entry']} SL {t['sl']} T {t['target']}" for t in result["ideas"])
+            ws.append_row([stamp, result["bull"], result["bear"], result["sideways"],
+                           ideas or "NO TRADE", result["text"]], value_input_option="RAW")
+        return f"Saved to the '{AGENT_TAB}' tab."
+    except Exception as e:
+        return f"Not saved: {e}"
+
+
+@st.cache_data(ttl=240, show_spinner=False)
+def run_nifty_agent():
+    try:
+        import nifty_agent
+
+        nifty_agent.CACHE = os.path.join(BASE_DIR, "agent_prices.csv")
+        now = datetime.now(IST).replace(tzinfo=None)
+        today = f"{now:%Y-%m-%d}"
+        records = fetch_from_sqlite_historical("NIFTY", today, expiry_type="current_week")
+        df = build_trending_oi_df(records, "15 min")
+        oi = None
+        if not df.empty:
+            clock = df["Time"].astype(str).str.split().str[-1]
+            oi = pd.DataFrame({"time": pd.to_datetime(today + " " + clock), "ce": df["Total CE OI"],
+                               "pe": df["Total PE OI"]})
+        result = nifty_agent.analyse(nifty_agent.finished_candles(pd.Timestamp(now)), oi, pd.Timestamp(now))
+        result["saved"] = (_save_agent_row(result) if result["fresh"] and is_market_open()[0]
+                           else "Market closed or prices delayed: nothing saved.")
+        return result
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def render_nifty_agent():
+    st.markdown("#### 🤖 NIFTY Agent: Bias, Range and Trade Idea")
+    result = run_nifty_agent()
+    if "error" in result:
+        st.info(f"Agent unavailable: {result['error']}")
+        return
+    cols = st.columns(3)
+    for col, label, key in zip(cols, ("🟢 Bull", "🔴 Bear", "🟡 Sideways"), ("bull", "bear", "sideways")):
+        col.metric(label, f"{result[key]} / 100")
+    st.code(result["text"], language=None)
+    st.caption(f"{result['saved']} Bias is the share of signals pointing each way, not a probability. "
+               "Ideas are for paper trading; no order is placed.")
+
+
 def _background_collector_loop():
     while True:
         with COLLECTOR_STATE_LOCK:
@@ -2918,6 +2999,7 @@ def _background_collector_loop():
             except Exception as e:
                 status_msg = f"Fetch error: {e}"
             capture_top3_oi("NIFTY")
+            run_nifty_agent()
             try:
                 trend = get_nifty_trend()[0]
                 if trend:
@@ -5118,6 +5200,7 @@ def run_streamlit_ui():
                             alt=f"{heading} for {symbol} on {target_date}",
                         )
 
+                render_nifty_agent()
                 render_nifty_trend_table()
                 render_top3_oi_table(symbol, target_date, data_mode == "Live Data")
 

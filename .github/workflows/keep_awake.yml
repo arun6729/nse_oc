@@ -1,0 +1,30 @@
+name: Keep dashboard awake
+on:
+  schedule:
+    - cron: "0 3 * * 1-5"   # 08:30 IST, Monday to Friday
+    - cron: "0 6 * * 1-5"   # 11:30 IST, in case the first run is late
+  workflow_dispatch:
+jobs:
+  visit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install playwright && python -m playwright install --with-deps chromium
+      - name: Open the app and wake it if asleep
+        run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              page.goto("https://nseoc-arun6729.streamlit.app/", timeout=120000)
+              page.wait_for_timeout(15000)
+              button = page.get_by_role("button", name="get this app back up")
+              if button.count():
+                  button.first.click()
+              page.wait_for_timeout(120000)
+              print("Visited:", page.title())
+              browser.close()
+          PY

@@ -4815,9 +4815,11 @@ def render_ml_logger_status():
                f"(+{len(rows) - len(live)} backfilled)")
     st.caption(f"**Status:** {ml_logger.STATE['status']}")
     st.caption(f"**Labels:** {ml_logger.STATE['label_status']}")
+    st.caption(f"**Sheet backup:** {ml_logger.STATE['sheet_status']}")
     if st.button("Backfill ~60 days of prices", width="stretch"):
         with st.spinner("Downloading past candles..."):
             st.success(f"Added {ml_logger.backfill()} rows.")
+        ml_logger.STATE["labelled_for"] = None  # label them and copy to the sheet now
     if len(rows):
         st.download_button("Download data (CSV)", ml_logger.dataset().to_csv(index=False),
                            "ml_dataset.csv", "text/csv")
@@ -5003,7 +5005,8 @@ def run_streamlit_ui():
             in_dhan_cid = st.text_input("Dhan Client ID", value=dh_cfg["client_id"] if dh_cfg else "", key="dhan_cid_in")
             in_dhan_tok = st.text_input(
                 "Dhan Access Token",
-                value=dh_cfg["access_token"] if dh_cfg else "",
+                value="",
+                placeholder="Saved. Paste a new token to replace it." if dh_cfg else "",
                 type="password",
                 key="dhan_tok_in",
             )

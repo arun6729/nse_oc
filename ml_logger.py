@@ -24,9 +24,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "ml_data.db")
 BAR = pd.Timedelta(minutes=5)
 SHEET_TAB = "ML Rows"
+LABEL_TAB = "ML Labels"
+LABEL_COLS = ["entry15", "ret15", "label15", "entry30", "ret30", "label30"]
 LABEL_AT = dtime(15, 40)  # daily labelling time, IST
 STATE = {"started": False, "last_row": None, "status": "Waiting for market hours",
-         "labelled_for": None, "label_retry_at": 0.0, "label_status": "Not run yet"}
+         "labelled_for": None, "label_retry_at": 0.0, "label_status": "Not run yet",
+         "restored": False, "sheet_status": "Not checked yet"}
 _LOCK = threading.Lock()
 
 # Fixed column order, so the CSV and the Google Sheet never shift
@@ -198,23 +201,90 @@ def export(path=os.path.join(BASE_DIR, "ml_dataset.csv")):
     return path, len(df)
 
 
-def mirror_to_sheet(api, end, captured, features):
-    """Second copy in Google Sheets, because cloud hosts wipe local files on restart."""
+def open_book(api):
+    """(spreadsheet, None), or (None, why not)."""
     cfg = api.get_google_sheets_secrets()
     if not cfg:
-        return "no Google Sheet configured"
+        return None, "no Google Sheet configured"
     client, err = api.get_gspread_client(cfg)
     if err:
-        return f"sheet: {err}"
-    book = client.open_by_key(cfg["spreadsheet_id"])
-    header = ["ts", "captured_at", "source"] + COLS
+        return None, f"sheet: {err}"
+    return client.open_by_key(cfg["spreadsheet_id"]), None
+
+
+def worksheet(book, title, header):
     try:
-        ws = book.worksheet(SHEET_TAB)
+        return book.worksheet(title)
     except Exception as e:
         if type(e).__name__ != "WorksheetNotFound":
             raise
-        ws = book.add_worksheet(title=SHEET_TAB, rows=1000, cols=len(header))
+        ws = book.add_worksheet(title=title, rows=1000, cols=len(header))
         ws.append_row(header)
+        return ws
+
+
+def sheet_records(ws):
+    values = ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+    return [dict(zip(values[0], row)) for row in values[1:]] if values else []
+
+
+def label_table(conn):
+    conn.execute("CREATE TABLE IF NOT EXISTS ml_labels (ts TEXT PRIMARY KEY, entry15 REAL, ret15 REAL, "
+                 "label15 INTEGER, entry30 REAL, ret30 REAL, label30 INTEGER)")
+
+
+def restore_from_sheet(api):
+    """After a restart, bring back rows and labels. Local data is never overwritten."""
+    book, why = open_book(api)
+    if not book:
+        return why
+    number = lambda v: None if v in ("", None) else float(v)
+    added = 0
+    for rec in sheet_records(worksheet(book, SHEET_TAB, ["ts", "captured_at", "source"] + COLS)):
+        features = {c: number(rec.get(c)) for c in COLS}
+        with closing(connect()) as conn, conn:
+            added += conn.execute("INSERT OR IGNORE INTO ml_rows VALUES (?,?,?,?)",
+                                  (rec["ts"], rec["captured_at"], rec["source"], json.dumps(features))).rowcount
+    labels = sheet_records(worksheet(book, LABEL_TAB, ["ts"] + LABEL_COLS))
+    with closing(connect()) as conn, conn:
+        label_table(conn)
+        conn.executemany("INSERT OR IGNORE INTO ml_labels VALUES (?,?,?,?,?,?,?)",
+                         [[r["ts"]] + [number(r.get(c)) for c in LABEL_COLS] for r in labels])
+    return f"restored {added} rows from the sheet"
+
+
+def push_to_sheet(api, now):
+    """Append rows (including backfilled ones) and finished labels that the sheet does not have yet."""
+    book, why = open_book(api)
+    if not book:
+        return why
+    # today's labels are complete only after the close
+    last_day = now.date() if now.time() >= LABEL_AT else now.date() - timedelta(days=1)
+    with closing(connect()) as conn:
+        rows = conn.execute("SELECT ts, captured_at, source, features FROM ml_rows ORDER BY ts").fetchall()
+        label_table(conn)
+        labels = conn.execute("SELECT * FROM ml_labels ORDER BY ts").fetchall()
+    blank = lambda v: "" if v is None else v
+    new_rows = [[t, c, s] + [blank(json.loads(f).get(k)) for k in COLS] for t, c, s, f in rows]
+    new_labels = [[blank(v) for v in r] for r in labels if r[0][:10] <= f"{last_day}"]
+    counts = []
+    for title, header, data in ((SHEET_TAB, ["ts", "captured_at", "source"] + COLS, new_rows),
+                                (LABEL_TAB, ["ts"] + LABEL_COLS, new_labels)):
+        ws = worksheet(book, title, header)
+        have = set(ws.col_values(1))
+        missing = [r for r in data if r[0] not in have]
+        if missing:
+            ws.append_rows(missing, value_input_option="RAW")
+        counts.append(len(missing))
+    return f"added {counts[0]} rows and {counts[1]} labels to the sheet"
+
+
+def mirror_to_sheet(api, end, captured, features):
+    """Second copy in Google Sheets, because cloud hosts wipe local files on restart."""
+    book, why = open_book(api)
+    if not book:
+        return why
+    ws = worksheet(book, SHEET_TAB, ["ts", "captured_at", "source"] + COLS)
     ws.append_row([f"{end:%Y-%m-%d %H:%M}", f"{captured:%Y-%m-%d %H:%M:%S}", "live"]
                   + ["" if features.get(c) is None else features[c] for c in COLS], value_input_option="RAW")
     return "copied to sheet"
@@ -249,7 +319,7 @@ def log_once(api, now=None):
     return True, f"Saved {end:%d-%b %H:%M}, {note}" + (f"; missing {'; '.join(errors)}" if errors else "")
 
 
-def label_if_due(now=None):
+def label_if_due(api=None, now=None):
     """Label once a day after LABEL_AT. A missed day is caught up when the app next starts."""
     now = now or datetime.now(IST)
     due = now.date() if now.time() >= LABEL_AT else now.date() - timedelta(days=1)
@@ -261,6 +331,8 @@ def label_if_due(now=None):
         export()
         STATE["labelled_for"] = due
         STATE["label_status"] = f"{count} rows labelled at {now:%d-%b %H:%M}"
+        if api:
+            STATE["sheet_status"] = push_to_sheet(api, now)
     except Exception as e:
         STATE["label_retry_at"] = time.time() + 900
         STATE["label_status"] = f"Failed, retrying in 15 min: {e}"
@@ -271,6 +343,12 @@ def _loop(api):
     while True:
         try:
             now = datetime.now(IST)
+            if not STATE["restored"]:
+                try:
+                    STATE["sheet_status"] = restore_from_sheet(api)
+                    STATE["restored"] = True
+                except Exception as e:  # keep logging; try the restore again next pass
+                    STATE["sheet_status"] = f"Restore failed: {e}"
             end = pd.Timestamp(now).floor("5min")
             in_session = api.is_market_open(now)[0] and dtime(9, 20) <= end.time() <= dtime(15, 30)
             # wait 20 s after the candle closes; keep retrying for 3 minutes if the feed is late
@@ -278,7 +356,8 @@ def _loop(api):
                 ok, STATE["status"] = log_once(api, now)
                 if ok:
                     done, STATE["last_row"] = end, f"{end:%d-%b %H:%M}"
-            label_if_due(now)
+            if STATE["restored"]:
+                label_if_due(api, now)
         except Exception as e:
             STATE["status"] = f"Logger error: {e}"
         time.sleep(15)

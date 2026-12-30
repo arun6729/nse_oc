@@ -2665,7 +2665,8 @@ def collect_all_indices_once():
 # ---------------------------------------------------------------------------
 # Top 3 change in OI (CE / PE) - previous vs current status
 # ---------------------------------------------------------------------------
-TOP3_SLOT_MINUTES = 15  # "previous" is the last reading of the earlier 15-min slot
+TOP3_SLOT_MINUTES = 5  # one saved reading per 5-min slot
+TOP3_TOLERANCE_MINUTES = 10  # how far a saved reading may be from "30 / 60 min ago"
 
 
 def _top3(changes):
@@ -2729,10 +2730,8 @@ def _strike_changes_groww(symbol):
 
 @st.cache_data(ttl=120, show_spinner=False)
 def capture_top3_oi(symbol):
-    """Fetch the current-week top 3, save it for this time slot, and return an error text or None."""
+    """Fetch the current-week top 3 and return (reading, error). It is saved only in market hours."""
     now = datetime.now(IST)
-    if not is_market_open(now)[0]:
-        return None
     errors = []
     for name, fetch in (("NSE", _strike_changes_nse), ("Dhan", _strike_changes_dhan), ("Groww", _strike_changes_groww)):
         try:
@@ -2742,28 +2741,40 @@ def capture_top3_oi(symbol):
             if not (snap["ce"] or snap["pe"]):
                 errors.append(f"{name}: no change in OI")
                 continue
+            if not is_market_open(now)[0]:
+                return snap, None
             slot = (now.hour * 60 + now.minute) // TOP3_SLOT_MINUTES
             with closing(sqlite3.connect(DB_FILE, timeout=15)) as conn, conn:
                 conn.execute("CREATE TABLE IF NOT EXISTS top3_oi (date TEXT, symbol TEXT, slot INTEGER, "
                              "payload TEXT, PRIMARY KEY (date, symbol, slot))")
                 conn.execute("INSERT OR REPLACE INTO top3_oi VALUES (?,?,?,?)",
                              (now.strftime("%Y-%m-%d"), symbol, slot, json.dumps(snap)))
-            return None
+            return snap, None
         except Exception as e:
             errors.append(f"{name}: {e}")
-    return "; ".join(errors)
+    return None, "; ".join(errors)
 
 
 def load_top3_oi(symbol, date_str):
-    """(previous, current) snapshots for the day; either can be None."""
+    """(60 min ago, 30 min ago, current) readings for the day; any of them can be None."""
     try:
         with closing(sqlite3.connect(DB_FILE, timeout=15)) as conn:
-            rows = conn.execute("SELECT payload FROM top3_oi WHERE date=? AND symbol=? ORDER BY slot DESC LIMIT 2",
+            rows = conn.execute("SELECT payload FROM top3_oi WHERE date=? AND symbol=?",
                                 (date_str, symbol)).fetchall()
     except sqlite3.Error:
         rows = []
-    snaps = [json.loads(r[0]) for r in rows] + [None, None]
-    return snaps[1], snaps[0]
+    mins = lambda snap: int(snap["time"][:2]) * 60 + int(snap["time"][3:])
+    snaps = sorted((json.loads(r[0]) for r in rows), key=mins)
+    if not snaps:
+        return None, None, None
+    current = snaps[-1]
+
+    def _ago(minutes):
+        target = mins(current) - minutes
+        best = min(snaps, key=lambda s: abs(mins(s) - target))
+        return best if abs(mins(best) - target) <= TOP3_TOLERANCE_MINUTES else None
+
+    return _ago(60), _ago(30), current
 
 
 def changed_strikes(previous, current):
@@ -2784,7 +2795,7 @@ def _indian_number(value):
     return ("-" if value < 0 else "") + tail
 
 
-def top3_oi_html(previous, current):
+def top3_oi_html(ago60, ago30, current):
     cell = "border:1px solid #9CA3AF;padding:6px 10px;text-align:right;white-space:nowrap;"
 
     def _table(title, snap, marks):
@@ -2802,29 +2813,35 @@ def top3_oi_html(previous, current):
                 tds = b + a + tds if side == "ce" else tds + a + b
             body += f"<tr>{tds}</tr>"
         stamp = f" ({snap['time']})" if snap else ""
-        return ('<table style="flex:1;min-width:420px;border-collapse:collapse;font-size:14px;">'
+        return ('<table style="flex:1;min-width:360px;border-collapse:collapse;font-size:14px;">'
                 f'<tr><th colspan="5" style="{cell}text-align:center;">{title}{stamp}</th></tr>'
                 f"<tr>{head}</tr>{body}</table>")
 
-    marks = {}
-    if previous and current:
-        marks = {side: changed_strikes(previous[side], current[side]) for side in ("ce", "pe")}
-    return ('<div style="display:flex;gap:28px;flex-wrap:wrap;overflow-x:auto;">'
-            + _table("Previous Status", previous, {}) + _table("Current Status", current, marks) + "</div>")
+    def _marks(before, after):
+        if not (before and after):
+            return {}
+        return {side: changed_strikes(before[side], after[side]) for side in ("ce", "pe")}
+
+    return ('<div style="display:flex;gap:18px;flex-wrap:wrap;overflow-x:auto;">'
+            + _table("Last 60 min", ago60, {}) + _table("Last 30 min", ago30, _marks(ago60, ago30))
+            + _table("Current Status", current, _marks(ago30, current)) + "</div>")
 
 
 def render_top3_oi_table(symbol, date_str, live):
     st.markdown(f"### 🎯 Top 3 Change in OI: CE (left) and PE (right), {symbol}")
-    error = capture_top3_oi(symbol) if live else None
-    previous, current = load_top3_oi(symbol, date_str)
+    fetched, error = capture_top3_oi(symbol) if live else (None, None)
+    ago60, ago30, current = load_top3_oi(symbol, date_str)
+    current = current or fetched  # outside market hours: show the chain as it stands now
     if not current:
-        st.info(f"No strike-wise reading saved yet. {error or 'It is captured during market hours.'}")
+        st.info(f"Could not read the option chain. {error}" if error
+                else "No saved reading for this date. Choose Live Data to fetch the current chain.")
         return
-    st.markdown(top3_oi_html(previous, current), unsafe_allow_html=True)
+    st.markdown(top3_oi_html(ago60, ago30, current), unsafe_allow_html=True)
     if error:
         st.warning(f"Showing the last saved reading. {error}")
     st.caption(f"Current week expiry {current['expiry']}, change in OI for the day, source {current['source']}. "
-               "Yellow = new in the top 3 (or changed place when no strike is new).")
+               "Yellow = new in the top 3 (or changed place) against the table on its left. "
+               "-- = no reading was saved at that time.")
 
 
 def _background_collector_loop():
@@ -2964,7 +2981,7 @@ def _to_15m(df):
 
 def heavyweight_metrics(df, now_ist):
     """Opening 30-min candles, last completed 30-min / 60-min windows, 9 EMA and VWAP."""
-    out = {"first15": None, "first30": None, "first60": None, "last15": None, "last15_at": "", "last30": None, "last30_at": "",
+    out = {"first15": None, "first30": None, "first60": None, "first90": None, "last15": None, "last15_at": "", "last30": None, "last30_at": "",
            "last60": None, "last60_at": "",
            "ema9": None, "vwap": None, "close": None, "forming": set()}
     df = _to_15m(df)
@@ -2974,7 +2991,8 @@ def heavyweight_metrics(df, now_ist):
     day = df[df.index.date == session]
 
     for key, start, end in (("first15", dtime(9, 15), dtime(9, 30)), ("first30", dtime(9, 15), dtime(9, 45)),
-                            ("first60", dtime(9, 15), dtime(10, 15))):
+                            ("first60", dtime(9, 15), dtime(10, 15)),
+                            ("first90", dtime(9, 15), dtime(10, 45))):
         part = day[(day.index.time >= start) & (day.index.time < end)]
         if not part.empty:
             out[key] = (part["close"].iloc[-1] / part["open"].iloc[0] - 1) * 100
@@ -3023,44 +3041,24 @@ def _arrow_level(price, level):
     return f"{'▲' if price >= level else '▼'} {level:,.2f}"
 
 
-def sector_intraday(spec, now_ist):
-    """First 15m / 30m / 1h and last completed 15m candle change (%) for a sector index."""
-    empty = {"First 15 Min": "--", "First 30 Min": "--", "First 1 Hour": "--", "Last 15 Min": "--",
-             "Last 30 Min": "--", "Last 60 Min": "--"}
-    df = pd.DataFrame()
-    for ticker in spec["yf_tickers"]:
-        df = _to_15m(fetch_candles(ticker, "15m", "5d"))
-        if not df.empty:
-            break
-    if df.empty:
-        return empty
-    session = df.index[-1].date()
-    day = df[df.index.date == session]
-    live = session == now_ist.date()
-    out = {}
-    for label, end in (("First 15 Min", dtime(9, 30)), ("First 30 Min", dtime(9, 45)),
-                       ("First 1 Hour", dtime(10, 15))):
-        part = day[(day.index.time >= dtime(9, 15)) & (day.index.time < end)]
-        if part.empty:
-            out[label] = "--"
-        else:
-            forming = live and now_ist.time() < end
-            out[label] = _arrow_pct((part["close"].iloc[-1] / part["open"].iloc[0] - 1) * 100, forming)
-    done = df[df.index + pd.Timedelta(minutes=15) <= now_ist]
-    out["Last 15 Min"] = (
-        _arrow_pct((done["close"].iloc[-1] / done["open"].iloc[-1] - 1) * 100) if not done.empty else "--"
-    )
-    for label, n_bars in (("Last 30 Min", 2), ("Last 60 Min", 4)):
-        pct, _ = last_window_change(day, now_ist, n_bars)
-        out[label] = _arrow_pct(pct) if pct is not None else "--"
-    return out
+SECTOR_WINDOWS = (("First 15m", "first15"), ("First 30m", "first30"), ("First 60m", "first60"),
+                  ("First 90m", "first90"), ("Last 60m", "last60"), ("Last 30m", "last30"), ("Last 15m", "last15"))
 
 
-def fetch_sector_intraday():
+def fetch_sector_metrics():
+    """Intraday window changes for every sector index, in SECTOR_SPECS order."""
     now_ist = datetime.now(IST)
+
+    def _one(spec):
+        df = pd.DataFrame()
+        for ticker in spec["yf_tickers"]:
+            df = fetch_candles(ticker, "15m", "5d")
+            if not df.empty:
+                break
+        return heavyweight_metrics(df, now_ist)
+
     with ThreadPoolExecutor(max_workers=len(SECTOR_SPECS)) as pool:
-        results = list(pool.map(lambda spec: sector_intraday(spec, now_ist), SECTOR_SPECS))
-    return pd.DataFrame(results)
+        return list(pool.map(_one, SECTOR_SPECS))
 
 
 def _signed(value):
@@ -3071,20 +3069,28 @@ def _signed(value):
 
 
 def heatmap_html(items, now_ist):
-    """Sideways-bar cards: right of the centre line is a gain, left is a fall."""
+    """Heavyweight stock cards."""
     rows = (("First 15m", "first15"), ("First 30m", "first30"), ("First 1h", "first60"),
             ("Last 60m", "last60"), ("Last 30m", "last30"))
-    data = [(item, heavyweight_metrics(
-        fetch_candles(f"{YF_ALIAS.get(item['code'], item['code'])}.NS", "15m", "5d"), now_ist)) for item in items]
-    # one scale for every card, so bar lengths can be compared across stocks
-    scale = max([abs(m[k]) for _, m in data for _, k in rows if m[k] is not None] + [0.5])
+    cards = []
+    for item in items:
+        m = heavyweight_metrics(
+            fetch_candles(f"{YF_ALIAS.get(item['code'], item['code'])}.NS", "15m", "5d"), now_ist)
+        weight = "" if item["weight"] is None else f'{item["weight"]:.2f}%'
+        cards.append((item["name"], weight, item["chg_pct"], m))
+    return sideways_cards_html(cards, rows)
+
+
+def sideways_cards_html(cards_in, rows):
+    """Cards of (name, weight text, day change, metrics): right of the line is a gain, left is a fall."""
+    # one scale for every card, so bar lengths can be compared
+    scale = max([abs(c[3][k]) for c in cards_in for _, k in rows if c[3][k] is not None] + [0.5])
 
     def _colour(v):
         return "#4B5563" if v is None or round(v, 2) == 0 else ("#15803D" if v > 0 else "#B91C1C")
 
     cards = []
-    for item, m in data:
-        chg = item["chg_pct"]
+    for name, weight_text, chg, m in cards_in:
         body = ""
         for label, key in rows:
             v = m[key]
@@ -3100,12 +3106,12 @@ def heatmap_html(items, now_ist):
                 f'<span style="position:relative;height:13px;">{bar}</span>'
                 f'<span style="text-align:right;font-weight:600;color:{_colour(v)};">{_signed(v)}{mark}</span></div>'
             )
-        weight = "" if item["weight"] is None else (
-            f' <span style="font-size:12px;font-weight:600;color:#6B7280;">({item["weight"]:.2f}%)</span>')
+        weight = "" if not weight_text else (
+            f' <span style="font-size:12px;font-weight:600;color:#6B7280;">({weight_text})</span>')
         cards.append(
             '<div style="background:#FFFFFF;border:1px solid #D1D5DB;border-top:4px solid #D1D5DB;'
             'border-radius:10px;padding:14px;color:#111827;">'
-            f'<div style="font-size:15px;font-weight:800;">{item["name"]}{weight}</div>'
+            f'<div style="font-size:15px;font-weight:800;">{name}{weight}</div>'
             f'<div style="font-size:28px;font-weight:900;margin:6px 0 10px;color:{_colour(chg)};">'
             f'{_signed(chg)}%</div>{body}</div>'
         )
@@ -4882,20 +4888,20 @@ def run_streamlit_ui():
                 st.markdown("### 🏭 Sectoral Current Position (%)")
                 sector_df = fetch_sectoral_positions()
                 sector_keys = [sector_sort_key(n) for n in sector_df["Sector"]]
-                sector_df["Sector"] = sector_df["Sector"].map(lambda n: with_weight(n, SECTOR_WEIGHTS))
-                sector_df = pd.concat(
-                    [sector_df[["Sector"]], fetch_sector_intraday(), sector_df[["Change (%)"]]], axis=1
-                )
-                # fetch_sector_intraday() follows SECTOR_SPECS order, so sort only after the columns are joined
-                sector_df = sector_df.iloc[sorted(range(len(sector_keys)), key=sector_keys.__getitem__)].reset_index(drop=True)
-                st.dataframe(
-                    style_sector_table(sector_df),
-                    column_config=get_sector_column_config(),
-                    width="stretch",
-                    hide_index=True,
-                    row_height=38,
-                    alt="Current intraday percentage change and directional status across major NSE sectoral indices",
-                )
+                order = sorted(range(len(sector_keys)), key=sector_keys.__getitem__)
+                metrics = fetch_sector_metrics()  # same order as SECTOR_SPECS, like sector_df
+                cards, text_rows = [], []
+                for i in order:
+                    name, m = sector_df["Sector"].iloc[i], metrics[i]
+                    weight = SECTOR_WEIGHTS.get(name)
+                    chg = pd.to_numeric(sector_df["Change (%)"].iloc[i], errors="coerce")
+                    chg = None if pd.isna(chg) else float(chg)
+                    cards.append((name, "" if weight is None else f"{weight:.2f}%", chg, m))
+                    text_rows.append({"Sector": with_weight(name, SECTOR_WEIGHTS),
+                                      **{label: _arrow_pct(m[key], key in m["forming"]) for label, key in SECTOR_WINDOWS},
+                                      "Change (%)": _signed(chg)})
+                st.markdown(sideways_cards_html(cards, SECTOR_WINDOWS), unsafe_allow_html=True)
+                sector_df = pd.DataFrame(text_rows)
                 snap.append("SECTORAL CURRENT POSITION (%) (Sector weight in NIFTY 50 in brackets)\n" + sector_df.to_string(index=False))
                 st.caption("Bracketed figures: NIFTY 50 sector weight, factsheet of 30-Nov-2026. Nifty Bank and FinNifty are pinned to the top; the rest are sorted by weight. Opening windows are open-to-close of 15-minute candles from 09:15 (* = still forming); Day Change (%) is vs previous close.")
 

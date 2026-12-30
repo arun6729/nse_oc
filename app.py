@@ -2278,6 +2278,34 @@ def build_trending_oi_df(records, timeframe_str):
     return out.sort_values("Time", ascending=False, kind="stable").reset_index(drop=True)
 
 
+def trending_oi_html(df_oi):
+    """Latest first. Colour = sign of Diff in OI; arrow = stronger or weaker than the reading before."""
+    diff = (df_oi["Total PE OI"] - df_oi["Total CE OI"]).tolist()
+    cell = "padding:7px 10px;border-bottom:1px solid #E5E7EB;text-align:center;white-space:nowrap;"
+    body = ""
+    for i, row in enumerate(df_oi.itertuples(index=False)):
+        time_text, ce, pe, _, expiry = row
+        value, older = diff[i], diff[i + 1] if i + 1 < len(diff) else None
+        # colour follows the sign of the number
+        colour, bg = (("#15803D", "#DCFCE7") if value > 0 else
+                      ("#B91C1C", "#FEE2E2") if value < 0 else ("#374151", "#F3F4F6"))
+        style, arrow = f"color:{colour};background:{bg};", ""
+        if older is not None and value != older and value != 0:
+            # arrow follows strength: up when the current sign has grown (or has just taken over)
+            stronger = value * older <= 0 or abs(value) > abs(older)
+            arrow = (' <span style="font-size:26px;line-height:1;vertical-align:-3px;">'
+                     f'{"⬆" if stronger else "⬇"}</span>')
+        body += (f'<tr><td style="{cell}">{time_text}</td><td style="{cell}color:#991B1B;">{int(ce):,}</td>'
+                 f'<td style="{cell}color:#1E3A8A;">{int(pe):,}</td>'
+                 f'<td style="{cell}{style}font-size:17px;font-weight:900;">{diff[i]:+,}{arrow}</td>'
+                 f'<td style="{cell}">{expiry}</td></tr>')
+    head = "".join(f'<th style="{cell}position:sticky;top:0;background:#1E4E8C;color:#FFFFFF;">{h}</th>'
+                   for h in ("Time (Date & IST)", "Total CE OI", "Total PE OI", "Diff in OI (PE − CE)", "Expiry Date"))
+    return ('<div style="max-height:430px;overflow:auto;border:1px solid #D6E2F1;border-radius:10px;margin-bottom:12px;">'
+            '<table style="width:100%;border-collapse:collapse;background:#FFFFFF;color:#111827;font-weight:700;">'
+            f"<tr>{head}</tr>{body}</table></div>")
+
+
 def _apply_styler_map(styler, func, subset):
     if hasattr(styler, "map"):
         return styler.map(func, subset=subset)
@@ -2685,13 +2713,15 @@ def _strike_changes_nse(symbol):
     raw = {_parse_date_flexible(r): r for r in res.json().get("expiryDates", [])}
     expiry = _select_three_expiries([d for d in raw if d])["current_week"]
     url = f"https://www.nseindia.com/api/option-chain-v3?type=Indices&symbol={symbol}&expiry={raw[expiry]}"
-    ce, pe = {}, {}
+    ce, pe, ltp = {}, {}, {"CE": {}, "PE": {}}
     for item in sess.get(url, timeout=10).json()["records"]["data"]:
         for key, out in (("CE", ce), ("PE", pe)):
             leg = item.get(key) or {}
+            if leg:
+                ltp[key][float(item["strikePrice"])] = float(leg.get("lastPrice") or 0)
             if "changeinOpenInterest" in leg:
                 out[float(item["strikePrice"])] = int(leg["changeinOpenInterest"] or 0)
-    return expiry, ce, pe
+    return expiry, ce, pe, ltp
 
 
 def _strike_changes_dhan(symbol):
@@ -2704,55 +2734,69 @@ def _strike_changes_dhan(symbol):
         expiry = _select_three_expiries([d for d in dates if d])["current_week"]
         time.sleep(3.1)
         chain = _dhan_post("optionchain", {**base, "Expiry": expiry.isoformat()}, cfg)["oc"]
-    ce, pe = {}, {}
+    ce, pe, ltp = {}, {}, {"CE": {}, "PE": {}}
     for strike, node in chain.items():
         for key, out in (("ce", ce), ("pe", pe)):
             leg = node.get(key) or {}
+            if leg:
+                ltp[key.upper()][float(strike)] = float(leg.get("last_price") or 0)
             if "previous_oi" in leg:
                 out[float(strike)] = int(leg.get("oi") or 0) - int(leg.get("previous_oi") or 0)
-    return expiry, ce, pe
+    return expiry, ce, pe, ltp
 
 
 def _strike_changes_groww(symbol):
     data, err = _fetch_groww_oc_with_err(symbol)
     if not data:
         raise RuntimeError(err)
-    ce, pe = {}, {}
+    ce, pe, ltp = {}, {}, {"CE": {}, "PE": {}}
     for row in data["optionChain"]["optionChains"]:
         strike = float(row.get("strikePrice") or 0)
         strike = strike / 100 if strike > 500000 else strike  # Groww may send paise
         for key, out in (("callOption", ce), ("putOption", pe)):
             leg = row.get(key) or {}
+            if leg:
+                ltp["CE" if key == "callOption" else "PE"][strike] = float(leg.get("ltp") or 0)
             if "openInterest" in leg and "prevOpenInterest" in leg:
                 out[strike] = int(leg["openInterest"] or 0) - int(leg["prevOpenInterest"] or 0)
-    return _extract_groww_active_expiry(data), ce, pe
+    return _extract_groww_active_expiry(data), ce, pe, ltp
 
 
-@st.cache_data(ttl=120, show_spinner=False)
-def capture_top3_oi(symbol):
-    """Fetch the current-week top 3 and return (reading, error). It is saved only in market hours."""
-    now = datetime.now(IST)
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_week_chain(symbol):
+    """Current-week change in OI and option prices from NSE, then Dhan, then Groww: (chain, error)."""
     errors = []
     for name, fetch in (("NSE", _strike_changes_nse), ("Dhan", _strike_changes_dhan), ("Groww", _strike_changes_groww)):
         try:
-            expiry, ce, pe = fetch(symbol)
-            snap = {"ce": _top3(ce), "pe": _top3(pe), "time": now.strftime("%H:%M"),
-                    "expiry": str(expiry), "source": name}
-            if not (snap["ce"] or snap["pe"]):
+            expiry, ce, pe, ltp = fetch(symbol)
+            if not (_top3(ce) or _top3(pe)):
                 errors.append(f"{name}: no change in OI")
                 continue
-            if not is_market_open(now)[0]:
-                return snap, None
-            slot = (now.hour * 60 + now.minute) // TOP3_SLOT_MINUTES
+            return {"expiry": str(expiry), "ce": ce, "pe": pe, "ltp": ltp, "source": name}, None
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+    return None, "; ".join(errors)
+
+
+def capture_top3_oi(symbol):
+    """Current top 3 as (reading, error). It is saved only in market hours."""
+    chain, error = fetch_week_chain(symbol)
+    if not chain:
+        return None, error
+    now = datetime.now(IST)
+    snap = {"ce": _top3(chain["ce"]), "pe": _top3(chain["pe"]), "time": now.strftime("%H:%M"),
+            "expiry": chain["expiry"], "source": chain["source"]}
+    if is_market_open(now)[0]:
+        slot = (now.hour * 60 + now.minute) // TOP3_SLOT_MINUTES
+        try:
             with closing(sqlite3.connect(DB_FILE, timeout=15)) as conn, conn:
                 conn.execute("CREATE TABLE IF NOT EXISTS top3_oi (date TEXT, symbol TEXT, slot INTEGER, "
                              "payload TEXT, PRIMARY KEY (date, symbol, slot))")
                 conn.execute("INSERT OR REPLACE INTO top3_oi VALUES (?,?,?,?)",
                              (now.strftime("%Y-%m-%d"), symbol, slot, json.dumps(snap)))
-            return snap, None
-        except Exception as e:
-            errors.append(f"{name}: {e}")
-    return None, "; ".join(errors)
+        except sqlite3.Error as e:
+            return snap, f"Could not save the reading: {e}"
+    return snap, None
 
 
 def load_top3_oi(symbol, date_str):
@@ -2796,25 +2840,28 @@ def _indian_number(value):
 
 
 def top3_oi_html(ago60, ago30, current):
-    cell = "border:1px solid #9CA3AF;padding:6px 10px;text-align:right;white-space:nowrap;"
+    cell = "border:1px solid #CBD5E1;padding:8px 6px;text-align:center;white-space:nowrap;"
+    heads = (("CE OI Change", "#FEE2E2", "#991B1B"), ("Strike", "#FEE2E2", "#991B1B"),
+             ("Position", "#E2E8F0", "#0F172A"), ("Strike", "#DCFCE7", "#166534"),
+             ("PE OI Change", "#DCFCE7", "#166534"))
 
     def _table(title, snap, marks):
-        head = "".join(f'<th style="{cell}text-align:left;">{h}</th>'
-                       for h in ("Value", "Strike", "Position", "strike", "value"))
+        head = "".join(f'<th style="{cell}background:{bg};color:{fg};font-weight:900;">{h}</th>'
+                       for h, bg, fg in heads)
         body = ""
         for i in range(3):
-            tds = f'<td style="{cell}">{i + 1}</td>'
+            tds = f'<td style="{cell}background:#F1F5F9;font-weight:900;">{i + 1}</td>'
             for side in ("ce", "pe"):
                 rows = snap[side] if snap else []
                 strike, value = rows[i] if i < len(rows) else (None, None)
-                mark = "background:#FDE047;font-weight:800;" if strike in marks.get(side, ()) else ""
-                a = f'<td style="{cell}{mark}">{"--" if strike is None else f"{strike:g}"}</td>'
-                b = f'<td style="{cell}{mark}">{"--" if value is None else _indian_number(value)}</td>'
+                mark = "background:#FDE047;" if strike in marks.get(side, ()) else "background:#FFFFFF;"
+                a = f'<td style="{cell}{mark}font-weight:900;">{"--" if strike is None else f"{strike:g}"}</td>'
+                b = f'<td style="{cell}{mark}font-weight:600;">{"--" if value is None else _indian_number(value)}</td>'
                 tds = b + a + tds if side == "ce" else tds + a + b
             body += f"<tr>{tds}</tr>"
-        stamp = f" ({snap['time']})" if snap else ""
-        return ('<table style="flex:1;min-width:360px;border-collapse:collapse;font-size:14px;">'
-                f'<tr><th colspan="5" style="{cell}text-align:center;">{title}{stamp}</th></tr>'
+        stamp = f" · {snap['time']}" if snap else ""
+        return ('<table style="flex:1;min-width:380px;border-collapse:collapse;font-size:15px;color:#111827;">'
+                f'<tr><th colspan="5" style="{cell}background:#1E4E8C;color:#FFFFFF;font-size:17px;">{title}{stamp}</th></tr>'
                 f"<tr>{head}</tr>{body}</table>")
 
     def _marks(before, after):
@@ -2828,7 +2875,14 @@ def top3_oi_html(ago60, ago30, current):
 
 
 def render_top3_oi_table(symbol, date_str, live):
-    st.markdown(f"### 🎯 Top 3 Change in OI: CE (left) and PE (right), {symbol}")
+    title = "### 🎯 Top 3 Change in OI: Current Week Expiry"
+    daily = fetch_candles("^NSEI", "1d", "5d")
+    if len(daily) >= 2:
+        spot, prev = float(daily["close"].iloc[-1]), float(daily["close"].iloc[-2])
+        change = spot - prev
+        title += (f" · NIFTY {spot:,.2f} (:{'green' if change >= 0 else 'red'}[{'▲' if change >= 0 else '▼'} "
+                  f"{change:+,.2f}, {change / prev * 100:+.2f}%])")
+    st.markdown(title)
     fetched, error = capture_top3_oi(symbol) if live else (None, None)
     ago60, ago30, current = load_top3_oi(symbol, date_str)
     current = current or fetched  # outside market hours: show the chain as it stands now
@@ -2839,7 +2893,7 @@ def render_top3_oi_table(symbol, date_str, live):
     st.markdown(top3_oi_html(ago60, ago30, current), unsafe_allow_html=True)
     if error:
         st.warning(f"Showing the last saved reading. {error}")
-    st.caption(f"Current week expiry {current['expiry']}, change in OI for the day, source {current['source']}. "
+    st.caption(f"{symbol}, current week expiry {current['expiry']}, change in OI for the day, source {current['source']}. "
                "Yellow = new in the top 3 (or changed place) against the table on its left. "
                "-- = no reading was saved at that time.")
 
@@ -2864,6 +2918,12 @@ def _background_collector_loop():
             except Exception as e:
                 status_msg = f"Fetch error: {e}"
             capture_top3_oi("NIFTY")
+            try:
+                trend = get_nifty_trend()[0]
+                if trend:
+                    update_trend_trade(trend)  # records the entry even with no screen open
+            except Exception:
+                pass  # the trade line must never stop the collector
 
             with COLLECTOR_STATE_LOCK:
                 COLLECTOR_STATE["last_fetch_at"] = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
@@ -3081,7 +3141,7 @@ def heatmap_html(items, now_ist):
     return sideways_cards_html(cards, rows)
 
 
-def sideways_cards_html(cards_in, rows):
+def sideways_cards_html(cards_in, rows, fixed_four=False):
     """Cards of (name, weight text, day change, metrics): right of the line is a gain, left is a fall."""
     # one scale for every card, so bar lengths can be compared
     scale = max([abs(c[3][k]) for c in cards_in for _, k in rows if c[3][k] is not None] + [0.5])
@@ -3115,10 +3175,13 @@ def sideways_cards_html(cards_in, rows):
             f'<div style="font-size:28px;font-weight:900;margin:6px 0 10px;color:{_colour(chg)};">'
             f'{_signed(chg)}%</div>{body}</div>'
         )
+    columns = ("repeat(4,minmax(0,1fr))" if fixed_four
+               else "repeat(auto-fill,minmax(max(230px,calc(25% - 12px)),1fr))")
+    min_width = "900px" if fixed_four else "0"
     return ('<div style="color:#6B7280;font-size:13px;margin-bottom:10px;">Right of the line is a gain, '
             'left is a fall. All values in %. * = window still forming.</div>'
-            '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(max(230px,calc(25% - 12px)),1fr));'
-            f'gap:12px;margin-bottom:6px;">{"".join(cards)}</div>')
+            f'<div style="overflow-x:auto;"><div style="display:grid;grid-template-columns:{columns};min-width:{min_width};'
+            f'gap:12px;margin-bottom:6px;">{"".join(cards)}</div></div>')
 
 
 # India VIX monitor
@@ -4031,19 +4094,88 @@ def nifty_trend_data(df15, volume, now_ist):
     return out
 
 
+def get_nifty_trend():
+    """(data, latest 15-min candle time) for the trend cards."""
+    df15 = _to_15m(fetch_candles("^NSEI", "15m", "60d"))
+    if df15.empty:
+        return None, None
+    bees = _to_15m(fetch_candles("NIFTYBEES.NS", "15m", "60d"))
+    volume = bees["volume"] if not bees.empty else pd.Series(dtype=float)
+    return nifty_trend_data(df15, volume, datetime.now(IST)), df15.index[-1]
+
+
+def aligned_side(data):
+    """'CE' to sell when all three are red, 'PE' when all three are green, else None."""
+    if not data or not data["signal"]:
+        return None
+    spot, band = data["price"], data["vwap"] * VWAP_BAND_PCT / 100
+    colours = [status[1] for _, _, _, status in data["ema"]]
+    colours.append("green" if spot - data["vwap"] > band else ("red" if data["vwap"] - spot > band else "yellow"))
+    return {"red": "CE", "green": "PE"}.get(colours[0]) if len(set(colours)) == 1 else None
+
+
+def two_strikes_itm(spot, side, step=50):
+    atm = int(spot / step + 0.5) * step
+    return atm - 2 * step if side == "CE" else atm + 2 * step
+
+
+def update_trend_trade(data):
+    """Record the entry when the signals first align. Returns (trade, current price, side now)."""
+    now = datetime.now(IST)
+    today = now.strftime("%Y-%m-%d")
+    side = aligned_side(data)
+    with closing(sqlite3.connect(DB_FILE, timeout=15)) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS trend_trade (date TEXT PRIMARY KEY, payload TEXT)")
+        row = conn.execute("SELECT payload FROM trend_trade WHERE date=?", (today,)).fetchone()
+    trade = json.loads(row[0]) if row else None
+    live = is_market_open(now)[0] and dtime(9, 15) <= now.time() <= dtime(15, 30) and data["at"].date() == now.date() \
+        if data and data["signal"] else False
+    new_entry = live and side and (not trade or trade["side"] != side)
+    if not (trade or new_entry):
+        return None, None, side
+    chain, _ = fetch_week_chain("NIFTY")
+    if new_entry and chain:
+        strike = two_strikes_itm(data["price"], side)
+        price = chain["ltp"][side].get(float(strike), 0)
+        if price > 0:
+            trade = {"side": side, "strike": strike, "entry": price, "time": now.strftime("%H:%M"),
+                     "expiry": chain["expiry"]}
+            with closing(sqlite3.connect(DB_FILE, timeout=15)) as conn, conn:
+                conn.execute("INSERT OR REPLACE INTO trend_trade VALUES (?,?)", (today, json.dumps(trade)))
+    current = None
+    if trade and chain and chain["expiry"] == trade["expiry"]:
+        current = chain["ltp"][trade["side"]].get(float(trade["strike"])) or None
+    return trade, current, side
+
+
+def trend_trade_line(data):
+    try:
+        trade, current, side = update_trend_trade(data)
+    except sqlite3.Error as e:
+        return f"Trade line unavailable: {e}"
+    if not trade:
+        if side:
+            return (f"Signals aligned: SELL {two_strikes_itm(data['price'], side)} {side}. "
+                    "No entry recorded (market closed or option price unavailable).")
+        return "No trade: the three signals are not aligned."
+    text = (f"SELL NIFTY {trade['strike']} {trade['side']} ({trade['expiry']}) · "
+            f"Entry ₹{trade['entry']:,.2f} at {trade['time']} · ")
+    text += "Current price unavailable" if current is None else (
+        f"Current ₹{current:,.2f} · P/L {trade['entry'] - current:+,.2f} points")
+    return text + ("" if side == trade["side"] else " · ⚠️ signals no longer aligned")
+
+
 def render_nifty_trend_table():
     st.markdown("#### 🚦 NIFTY 50 Trend & VWAP Signal")
-    df15 = _to_15m(fetch_candles("^NSEI", "15m", "60d"))
-    bees = _to_15m(fetch_candles("NIFTYBEES.NS", "15m", "60d"))
-    now_ist = datetime.now(IST)
-    data = None if df15.empty else nifty_trend_data(df15, bees["volume"] if not bees.empty else pd.Series(dtype=float), now_ist)
+    data, last_candle = get_nifty_trend()
     if not data:
         st.info("NIFTY 50 candles are unavailable right now.")
         return
-
     st.markdown(nifty_trend_cards_html(data), unsafe_allow_html=True)
-    st.caption(f"Latest 15-min candle starts {df15.index[-1]:%d-%b %H:%M} (Yahoo, may be delayed). "
-               "VWAP is estimated using NIFTYBEES volume, so it can differ from your futures chart.")
+    st.markdown(f'<div style="border:2px solid #1E4E8C;border-radius:10px;padding:10px 12px;margin:6px 0;'
+                f'font-size:16px;font-weight:800;">{trend_trade_line(data)}</div>', unsafe_allow_html=True)
+    st.caption(f"Latest 15-min candle starts {last_candle:%d-%b %H:%M} (Yahoo, may be delayed). "
+               "VWAP is estimated using NIFTYBEES volume. The trade line is a paper record; no order is placed.")
 
 
 def nifty_trend_cards_html(data):
@@ -4900,7 +5032,7 @@ def run_streamlit_ui():
                     text_rows.append({"Sector": with_weight(name, SECTOR_WEIGHTS),
                                       **{label: _arrow_pct(m[key], key in m["forming"]) for label, key in SECTOR_WINDOWS},
                                       "Change (%)": _signed(chg)})
-                st.markdown(sideways_cards_html(cards, SECTOR_WINDOWS), unsafe_allow_html=True)
+                st.markdown(sideways_cards_html(cards, SECTOR_WINDOWS, fixed_four=True), unsafe_allow_html=True)
                 sector_df = pd.DataFrame(text_rows)
                 snap.append("SECTORAL CURRENT POSITION (%) (Sector weight in NIFTY 50 in brackets)\n" + sector_df.to_string(index=False))
                 st.caption("Bracketed figures: NIFTY 50 sector weight, factsheet of 30-Nov-2026. Nifty Bank and FinNifty are pinned to the top; the rest are sorted by weight. Opening windows are open-to-close of 15-minute candles from 09:15 (* = still forming); Day Change (%) is vs previous close.")
@@ -4974,6 +5106,8 @@ def run_streamlit_ui():
                         snap.append(f"NOTE: {note}")
                     if df_oi.empty:
                         st.info(f"No records available yet for {exp_type.replace('_', ' ')} ({symbol} on {target_date}).")
+                    elif exp_type == "current_week":
+                        st.markdown(trending_oi_html(df_oi), unsafe_allow_html=True)
                     else:
                         st.dataframe(
                             style_trending_oi_table(df_oi),

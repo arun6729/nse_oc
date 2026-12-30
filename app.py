@@ -22,6 +22,7 @@ import requests
 import streamlit as st
 
 import ml_logger
+import structure_scanner
 
 try:
     import yfinance as yf
@@ -5265,6 +5266,7 @@ def run_streamlit_ui():
             def _render_stock_panels():
                 stock_copy_slot = st.empty()
                 stock_snap = []
+                stock_snap.append(structure_scanner.render(fetch_fno_symbols, fetch_candles.__wrapped__, YF_ALIAS))
                 render_divergence_table()
                 stock_snap.append(snapshot_divergence_text())
 

@@ -999,12 +999,12 @@ def _extract_groww_expiry_dates(oc_json):
     return sorted(set(candidates))
 
 
-ATM_STRIKES_EACH_SIDE = 10  # NIFTY current week: strikes counted on each side of spot
+ATM_STRIKES_EACH_SIDE = 8  # NIFTY current week: strikes counted on each side of spot
 
 
 def _near_spot_oi(rows, spot):
     """
-    (CE OI, PE OI) summed over the 10 strikes above spot and the 10 at or below it.
+    (CE OI, PE OI) summed over the 8 strikes above spot and the 8 at or below it.
     rows: (strike, ce_oi, pe_oi). Returns (0, 0) when spot is unknown, so that a
     full-chain total is never saved by mistake.
     """
@@ -2405,7 +2405,7 @@ def breaks_html(found):
     return "".join(
         f'<span style="display:inline-block;margin:1px 3px;padding:3px 8px;border-radius:6px;color:#FFFFFF;'
         f'background:{"#16A34A" if label in ("D.H.B.", "ORB1 high", "ORB2 high") else "#DC2626"};">'
-        f'{label} ({price:,.1f})</span>' for label, price in found)
+        f'{label}</span>' for label, _ in found)
 
 
 def nifty_breaks_for(df_oi, date_str):

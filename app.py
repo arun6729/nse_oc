@@ -2340,7 +2340,7 @@ def build_trending_oi_df(records, timeframe_str):
 
 
 NIFTY_LOT_SIZE = 65
-STRENGTH_DOT_LEVELS = (20, 60)  # under 20% one dot, 20% to under 60% two, 60% and above three
+STRENGTH_DOT_LEVELS = (20, 40, 60)  # under 20% one dot, 20+ two, 40+ three, 60+ four
 
 
 def oi_strength(ce, pe):
@@ -2352,7 +2352,7 @@ def oi_strength(ce, pe):
 def strength_html(ce, pe):
     value = oi_strength(ce, pe)
     colour = "#16A34A" if value > 0 else ("#DC2626" if value < 0 else "#6B7280")
-    dots = 1 + sum(abs(value) >= level for level in STRENGTH_DOT_LEVELS) if value else 0
+    dots = 1 + sum(round(abs(value)) >= level for level in STRENGTH_DOT_LEVELS)
     return (f'<span style="display:inline-flex;align-items:center;border:1px solid {colour};border-radius:20px;'
             f'overflow:hidden;min-width:112px;"><span style="background:{colour};color:#FFFFFF;padding:3px 10px;'
             f'min-width:44px;">{value:+.0f}%</span><span style="color:{colour};background:#FFFFFF;padding:0 8px;'

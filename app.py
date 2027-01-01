@@ -2339,13 +2339,92 @@ def build_trending_oi_df(records, timeframe_str):
     return out.sort_values("Time", ascending=False, kind="stable").reset_index(drop=True)
 
 
-def trending_oi_html(df_oi):
+NIFTY_LOT_SIZE = 65
+STRENGTH_DOT_LEVELS = (20, 60)  # under 20% one dot, 20% to under 60% two, 60% and above three
+
+
+def oi_strength(ce, pe):
+    """Diff in OI (PE - CE) as a % of the larger side: positive bullish, negative bearish."""
+    larger = max(ce, pe)
+    return (pe - ce) / larger * 100 if larger else 0.0
+
+
+def strength_html(ce, pe):
+    value = oi_strength(ce, pe)
+    colour = "#16A34A" if value > 0 else ("#DC2626" if value < 0 else "#6B7280")
+    dots = 1 + sum(abs(value) >= level for level in STRENGTH_DOT_LEVELS) if value else 0
+    return (f'<span style="display:inline-flex;align-items:center;border:1px solid {colour};border-radius:20px;'
+            f'overflow:hidden;min-width:112px;"><span style="background:{colour};color:#FFFFFF;padding:3px 10px;'
+            f'min-width:44px;">{value:+.0f}%</span><span style="color:{colour};background:#FFFFFF;padding:0 8px;'
+            f'letter-spacing:2px;">{"●" * dots}</span></span>')
+
+
+def range_breaks(times, candles):
+    """
+    For each reading time, the breaks in the 5-min candles since the reading before it:
+    ORB1 (09:15-09:45) and ORB2 (09:15-10:15) on their first break, day high / low on every new one.
+    """
+    events = []  # (candle close time, label, price)
+    if candles is not None and not candles.empty:
+        clock = candles.index.time
+        for name, end in (("ORB1", dtime(9, 45)), ("ORB2", dtime(10, 15))):
+            opening, later = candles[clock < end], candles[clock >= end]
+            if opening.empty:
+                continue
+            for side, column, hits in (("high", "high", later["high"] > opening["high"].max()),
+                                       ("low", "low", later["low"] < opening["low"].min())):
+                if hits.any():
+                    first = later[hits].iloc[0]
+                    events.append((first.name + timedelta(minutes=5), f"{name} {side}", float(first[column])))
+        high, low = candles["high"].cummax().shift(), candles["low"].cummin().shift()
+        for start, row, top, bottom in zip(candles.index, candles.itertuples(), high, low):
+            if start.time() < dtime(9, 30):
+                continue
+            if row.high > top:
+                events.append((start + timedelta(minutes=5), "D.H.B.", float(row.high)))
+            if row.low < bottom:
+                events.append((start + timedelta(minutes=5), "D.L.B.", float(row.low)))
+
+    out = [[] for _ in times]
+    previous = None
+    for i in sorted(range(len(times)), key=lambda i: times[i]):
+        found = {}
+        for at, label, price in sorted(events, key=lambda e: e[0]):
+            at = at.replace(tzinfo=None)
+            if at <= times[i] and (previous is None or at > previous):
+                best = max if label in ("D.H.B.", "ORB1 high", "ORB2 high") else min
+                found[label] = best(price, found.get(label, price))
+        out[i] = list(found.items())
+        previous = times[i]
+    return out
+
+
+def breaks_html(found):
+    if not found:
+        return "-"
+    return "".join(
+        f'<span style="display:inline-block;margin:1px 3px;padding:3px 8px;border-radius:6px;color:#FFFFFF;'
+        f'background:{"#16A34A" if label in ("D.H.B.", "ORB1 high", "ORB2 high") else "#DC2626"};">'
+        f'{label} ({price:,.1f})</span>' for label, price in found)
+
+
+def nifty_breaks_for(df_oi, date_str):
+    candles = fetch_candles("^NSEI", "5m", "60d")
+    if not candles.empty:
+        candles = candles[candles.index.strftime("%Y-%m-%d") == date_str]
+        candles = candles[(candles.index.time >= dtime(9, 15)) & (candles.index.time < dtime(15, 30))]
+        candles = candles[candles.index + timedelta(minutes=5) <= datetime.now(IST)]  # finished only
+    times = pd.to_datetime(df_oi["Time"], errors="coerce")
+    return range_breaks([t.to_pydatetime() if pd.notna(t) else datetime.min for t in times], candles)
+
+
+def trending_oi_html(df_oi, breaks=None):
     """Latest first. Colour = sign of Diff in OI; arrow = stronger or weaker than the reading before."""
     diff = (df_oi["Total PE OI"] - df_oi["Total CE OI"]).tolist()
     cell = "padding:7px 10px;border-bottom:1px solid #E5E7EB;text-align:center;white-space:nowrap;"
     body = ""
     for i, row in enumerate(df_oi.itertuples(index=False)):
-        time_text, ce, pe, _, expiry = row
+        time_text, ce, pe = row[:3]
         value, older = diff[i], diff[i + 1] if i + 1 < len(diff) else None
         # colour follows the sign of the number
         colour, bg = (("#15803D", "#DCFCE7") if value > 0 else
@@ -2359,9 +2438,11 @@ def trending_oi_html(df_oi):
         body += (f'<tr><td style="{cell}">{time_text}</td><td style="{cell}color:#991B1B;">{int(ce):,}</td>'
                  f'<td style="{cell}color:#1E3A8A;">{int(pe):,}</td>'
                  f'<td style="{cell}{style}font-size:17px;font-weight:900;">{diff[i]:+,}{arrow}</td>'
-                 f'<td style="{cell}">{expiry}</td></tr>')
+                 f'<td style="{cell}">{strength_html(ce, pe)}</td>'
+                 + ("" if breaks is None else f'<td style="{cell}">{breaks_html(breaks[i])}</td>') + '</tr>')
     head = "".join(f'<th style="{cell}position:sticky;top:0;background:#1E4E8C;color:#FFFFFF;">{h}</th>'
-                   for h in ("Time (Date & IST)", "Total CE OI", "Total PE OI", "Diff in OI (PE − CE)", "Expiry Date"))
+                   for h in ("Time (Date & IST)", "Total CE OI", "Total PE OI", "Diff in OI (PE − CE)", "Strength")
+                   + (() if breaks is None else ("ORB / Day break",)))
     return ('<div style="max-height:430px;overflow:auto;border:1px solid #D6E2F1;border-radius:10px;margin-bottom:12px;">'
             '<table style="width:100%;border-collapse:collapse;background:#FFFFFF;color:#111827;font-weight:700;">'
             f"<tr>{head}</tr>{body}</table></div>")
@@ -2407,9 +2488,6 @@ def style_trending_oi_table(df_in):
             styler, lambda _: "font-weight: 700; color: #1E3A8A; background-color: #EFF6FF;", subset=["Total PE OI"]
         )
         styler = _apply_styler_map(styler, _color_diff, subset=["Diff in OI"])
-        styler = _apply_styler_map(
-            styler, lambda _: "font-weight: 700; color: #374151; background-color: #F9FAFB;", subset=["Expiry Date"]
-        )
         return styler
     except Exception:
         return df_in
@@ -2874,7 +2952,7 @@ def capture_top3_oi(symbol):
 
 
 def load_top3_oi(symbol, date_str):
-    """(60 min ago, 30 min ago, current) readings for the day; any of them can be None."""
+    """(90, 60, 30 min ago, current) readings for the day; any of them can be None."""
     try:
         with closing(sqlite3.connect(DB_FILE, timeout=15)) as conn:
             rows = conn.execute("SELECT payload FROM top3_oi WHERE date=? AND symbol=?",
@@ -2884,7 +2962,7 @@ def load_top3_oi(symbol, date_str):
     mins = lambda snap: int(snap["time"][:2]) * 60 + int(snap["time"][3:])
     snaps = sorted((json.loads(r[0]) for r in rows), key=mins)
     if not snaps:
-        return None, None, None
+        return None, None, None, None
     current = snaps[-1]
 
     def _ago(minutes):
@@ -2892,7 +2970,7 @@ def load_top3_oi(symbol, date_str):
         best = min(snaps, key=lambda s: abs(mins(s) - target))
         return best if abs(mins(best) - target) <= TOP3_TOLERANCE_MINUTES else None
 
-    return _ago(60), _ago(30), current
+    return _ago(90), _ago(60), _ago(30), current
 
 
 def changed_strikes(previous, current):
@@ -2913,7 +2991,7 @@ def _indian_number(value):
     return ("-" if value < 0 else "") + tail
 
 
-def top3_oi_html(ago60, ago30, current):
+def top3_oi_html(ago90, ago60, ago30, current):
     cell = "border:1px solid #CBD5E1;padding:8px 6px;text-align:center;white-space:nowrap;"
     heads = (("CE OI Change", "#FEE2E2", "#991B1B"), ("Strike", "#FEE2E2", "#991B1B"),
              ("Position", "#E2E8F0", "#0F172A"), ("Strike", "#DCFCE7", "#166534"),
@@ -2944,7 +3022,7 @@ def top3_oi_html(ago60, ago30, current):
         return {side: changed_strikes(before[side], after[side]) for side in ("ce", "pe")}
 
     return ('<div style="display:flex;gap:18px;flex-wrap:wrap;overflow-x:auto;">'
-            + _table("Last 60 min", ago60, {}) + _table("Last 30 min", ago30, _marks(ago60, ago30))
+            + _table("Last 90 min", ago90, {}) + _table("Last 60 min", ago60, _marks(ago90, ago60)) + _table("Last 30 min", ago30, _marks(ago60, ago30))
             + _table("Current Status", current, _marks(ago30, current)) + "</div>")
 
 
@@ -2958,13 +3036,13 @@ def render_top3_oi_table(symbol, date_str, live):
                   f"{change:+,.2f}, {change / prev * 100:+.2f}%])")
     st.markdown(title)
     fetched, error = capture_top3_oi(symbol) if live else (None, None)
-    ago60, ago30, current = load_top3_oi(symbol, date_str)
+    ago90, ago60, ago30, current = load_top3_oi(symbol, date_str)
     current = current or fetched  # outside market hours: show the chain as it stands now
     if not current:
         st.info(f"Could not read the option chain. {error}" if error
                 else "No saved reading for this date. Choose Live Data to fetch the current chain.")
         return
-    st.markdown(top3_oi_html(ago60, ago30, current), unsafe_allow_html=True)
+    st.markdown(top3_oi_html(ago90, ago60, ago30, current), unsafe_allow_html=True)
     if error:
         st.warning(f"Showing the last saved reading. {error}")
     st.caption(f"{symbol}, current week expiry {current['expiry']}, change in OI for the day, source {current['source']}. "
@@ -4664,6 +4742,271 @@ def render_opening_range_table():
     st.caption("30-Min range = 09:15–09:45 candles, 60-Min range = 09:15–10:15 candles. ORB status compares the live spot price with each range.")
 
 
+# ---------------------------------------------------------------------------
+# Scorecard tab: NIFTY 50 strength / bias for the rest of the day
+# Every reading is rebuilt "as of" its time from completed 15-min candles and saved OI rows.
+# ---------------------------------------------------------------------------
+SC_WEIGHTS = {"OI": 25, "VWAP": 15, "Heavy": 15, "OR": 10, "EMA": 10, "A/D": 10, "Sector": 8, "PCR": 7}
+SC_WINDOWS = (15, 30, 60, None)  # minutes back; None = since 09:15
+SC_BLEND_EARLY = (0.20, 0.25, 0.30, 0.25)
+SC_BLEND_LATE = (0.35, 0.30, 0.20, 0.15)  # readings from 14:00
+SC_TIMES = (dtime(10, 15), dtime(11, 15), dtime(12, 15), dtime(13, 15), dtime(14, 15), dtime(15, 15))
+SC_OI_MIN_CHANGE = 0.01  # OI moves under 1% of CE+PE count as tiny
+SC_VIX_JUMP_PCT = 3.0  # VIX move over 60 minutes that lowers the bias one level
+SC_MIN_COVERAGE = 60  # no score if less than this much weight has data
+SC_SKIP_SECTORS = {"FinNifty", "Nifty Oil & Gas"}  # overlap Nifty Bank / Nifty Energy
+SC_LABELS = ("Strong bearish", "Mild bearish", "Sideways", "Mild bullish", "Strong bullish")
+
+
+def _sc_clip(x):
+    return max(-1.0, min(1.0, x))
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _sc_load_candles():
+    """{ticker: 15-min candles} for everything the scorecard needs."""
+    stocks = set(ADV_DEC_INDEX_MAP["NIFTY 50"]["constituents"]) | {c for c, _ in fetch_nifty_top7_weights()[0]}
+    jobs = {f"{YF_ALIAS.get(c, c)}.NS": "5d" for c in stocks}
+    for spec in SECTOR_SPECS:
+        jobs.update({t: "5d" for t in spec["yf_tickers"]})
+    jobs.update({"^NSEI": "60d", "NIFTYBEES.NS": "5d", "^INDIAVIX": "5d"})
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        frames = pool.map(lambda kv: _to_15m(fetch_candles(kv[0], "15m", kv[1])), jobs.items())
+        return dict(zip(jobs, frames))
+
+
+def _sc_day(df, at):
+    """Candles of at's session that had finished by `at`."""
+    if df is None or df.empty:
+        return None
+    start = datetime.combine(at.date(), dtime(9, 15)).replace(tzinfo=IST)
+    end = at.replace(tzinfo=IST) - timedelta(minutes=15)
+    day = df[(df.index >= start) & (df.index <= end)]
+    return None if day.empty else day
+
+
+def _sc_move(df, at, minutes):
+    """% change of price over the window ending at `at`."""
+    day = _sc_day(df, at)
+    if day is None or at - (day.index[-1].replace(tzinfo=None) + timedelta(minutes=15)) > timedelta(minutes=15):
+        return None
+    base = float(day["open"].iloc[0])
+    if minutes:
+        earlier = _sc_day(df, at - timedelta(minutes=minutes))
+        if earlier is not None:
+            base = float(earlier["close"].iloc[-1])
+    return (float(day["close"].iloc[-1]) / base - 1) * 100
+
+
+def _sc_blend(values, at):
+    """Weighted mix of the window scores, ignoring windows with no data."""
+    blend = SC_BLEND_LATE if at.hour >= 14 else SC_BLEND_EARLY
+    have = [(w, v) for w, v in zip(blend, values) if v is not None]
+    return sum(w * v for w, v in have) / sum(w for w, _ in have) if have else None
+
+
+def _sc_oi_rows(date_str, db_source):
+    rows = []
+    for r in fetch_historical_data("NIFTY", date_str, expiry_type="current_week", db_source=db_source):
+        try:
+            hh, mm = str(r["time"]).split(":")[:2]
+            rows.append((int(hh) * 60 + int(mm), float(r["total_ce_oi"]), float(r["total_pe_oi"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return sorted(x for x in rows if x[0] >= 555 and x[1] > 0 and x[2] > 0)
+
+
+def _sc_oi_pcr(rows, at):
+    """(OI score, PCR score) from saved current-week readings."""
+    now_m = at.hour * 60 + at.minute
+
+    def near(target):
+        hits = [r for r in rows if abs(r[0] - target) <= 10 and r[0] <= now_m]
+        return min(hits, key=lambda r: abs(r[0] - target)) if hits else None
+
+    end = near(now_m)
+    oi, pcr = [], []
+    for minutes in SC_WINDOWS:
+        if minutes:
+            start = near(now_m - minutes)
+        else:
+            start = next((r for r in rows if r[0] <= 585), None)  # first reading by 09:45
+        if not end or not start or start[0] >= end[0]:
+            oi.append(None)
+            pcr.append(None)
+            continue
+        d_ce, d_pe = end[1] - start[1], end[2] - start[2]
+        size = abs(d_ce) + abs(d_pe)
+        oi.append(0.0 if size < SC_OI_MIN_CHANGE * (end[1] + end[2]) else (d_pe - d_ce) / size)
+        pcr.append(_sc_clip((end[2] / end[1] - start[2] / start[1]) / 0.10))
+    return _sc_blend(oi, at), _sc_blend(pcr, at)
+
+
+def _sc_factors(candles, oi_rows, weights, at):
+    """{factor: score from -1 to +1, or None} plus the Nifty spot, as of `at`."""
+    out = dict.fromkeys(SC_WEIGHTS)
+    nifty = candles.get("^NSEI")
+    day = _sc_day(nifty, at)
+    if day is None or at - (day.index[-1].replace(tzinfo=None) + timedelta(minutes=15)) > timedelta(minutes=15):
+        return out, None
+    spot = float(day["close"].iloc[-1])
+    out["OI"], out["PCR"] = _sc_oi_pcr(oi_rows, at)
+
+    bees = candles.get("NIFTYBEES.NS")
+    if bees is not None and not bees.empty:
+        vol = bees["volume"].reindex(day.index).fillna(0)
+        if vol.sum() > 0:
+            vwap = float(((day["high"] + day["low"] + day["close"]) / 3 * vol).sum() / vol.sum())
+            gap = (spot / vwap - 1) * 100
+            out["VWAP"] = 0.0 if abs(gap) <= VWAP_BAND_PCT else _sc_clip(gap / 0.20)
+
+    first30 = day[day.index.time < dtime(9, 45)]
+    first60 = day[day.index.time < dtime(10, 15)]
+    if at.time() >= dtime(10, 15) and not first30.empty:
+        if spot > first60["high"].max():
+            out["OR"] = 1.0
+        elif spot < first60["low"].min():
+            out["OR"] = -1.0
+        else:
+            out["OR"] = 0.5 if spot > first30["high"].max() else (-0.5 if spot < first30["low"].min() else 0.0)
+
+    history = nifty[nifty.index <= day.index[-1]]
+    history = history[(history.index.time >= dtime(9, 15)) & (history.index.time < dtime(15, 30))]
+    ema_score = 0.0
+    for minutes in (45, 180):
+        close = _session_candles(history, minutes)["close"]
+        emas = [float(close.ewm(span=n, adjust=False).mean().iloc[-1]) for n in (7, 30)]
+        ema_score += 0.5 if spot > max(emas) else (-0.5 if spot < min(emas) else 0.0)
+    out["EMA"] = ema_score
+
+    def stock_moves(codes, minutes):
+        moves = {c: _sc_move(candles.get(f"{YF_ALIAS.get(c, c)}.NS"), at, minutes) for c in codes}
+        return {c: v for c, v in moves.items() if v is not None}
+
+    constituents = ADV_DEC_INDEX_MAP["NIFTY 50"]["constituents"]
+    heavy, ad, sector = [], [], []
+    for minutes in SC_WINDOWS:
+        moves = stock_moves([c for c, _ in weights], minutes)
+        total = sum(w for c, w in weights if c in moves)
+        heavy.append(_sc_clip(sum(w * moves[c] for c, w in weights if c in moves) / total / 0.30)
+                     if len(moves) >= 6 else None)
+
+        moves = stock_moves(constituents, minutes)
+        ad.append(sum((v > 0) - (v < 0) for v in moves.values()) / len(moves)
+                  if len(moves) >= 0.8 * len(constituents) else None)
+
+        parts = []
+        for spec in SECTOR_SPECS:
+            if spec["label"] in SC_SKIP_SECTORS:
+                continue
+            for ticker in spec["yf_tickers"]:
+                move = _sc_move(candles.get(ticker), at, minutes)
+                if move is not None:
+                    parts.append((SECTOR_WEIGHTS.get(spec["label"], 0), move))
+                    break
+        total = sum(w for w, _ in parts)
+        sector.append(_sc_clip(sum(w * m for w, m in parts) / total / 0.50) if total else None)
+    out["Heavy"], out["A/D"], out["Sector"] = (_sc_blend(v, at) for v in (heavy, ad, sector))
+    return out, spot
+
+
+def _sc_reading(candles, oi_rows, weights, at):
+    factors, spot = _sc_factors(candles, oi_rows, weights, at)
+    points = {k: None if v is None else v * SC_WEIGHTS[k] for k, v in factors.items()}
+    coverage = sum(SC_WEIGHTS[k] for k, v in points.items() if v is not None)
+    total = level = None
+    note = ""
+    if coverage >= SC_MIN_COVERAGE:
+        total = round(sum(v for v in points.values() if v is not None) * 100 / coverage, 1)
+        level = 2 if total >= 40 else 1 if total >= 15 else 0 if total > -15 else -1 if total > -40 else -2
+        vix = _sc_move(candles.get("^INDIAVIX"), at, 60)
+        if vix is not None and level * vix > 0 and abs(vix) >= SC_VIX_JUMP_PCT:
+            level -= 1 if level > 0 else -1
+            note = f"VIX {vix:+.1f}%: lowered one level"
+    return {"spot": spot, "points": points, "coverage": coverage, "total": total,
+            "bias": "Not enough data" if level is None else SC_LABELS[level + 2], "note": note}
+
+
+def _sc_side(score):
+    return 1 if score >= 15 else (-1 if score <= -15 else 0)
+
+
+def _sc_verdict(score, previous):
+    """previous: earlier hourly scores, oldest first."""
+    if not previous:
+        return "Starting bias"
+    last, side = previous[-1], _sc_side(score)
+    direction = next((_sc_side(p) for p in reversed(previous) if _sc_side(p)), 0)
+    if side and direction == -side:
+        return "Reversal"
+    if _sc_side(last) and (not side or abs(last) - abs(score) >= 15):
+        return "Fading"
+    if not side:
+        return "No trend"
+    if abs(score) - abs(last) >= 15:
+        return "Strengthening"
+    return "Continuation" if _sc_side(last) == side else "New bias"
+
+
+def render_scorecard(db_source="Auto (Supabase -> SQLite)"):
+    st.markdown("### 🧮 NIFTY 50 Strength / Bias Scorecard")
+    with st.spinner("Building the scorecard..."):
+        candles = _sc_load_candles()
+    nifty = candles.get("^NSEI")
+    if nifty is None or nifty.empty:
+        st.info("Nifty candles are not available right now. The scorecard will retry on the next refresh.")
+        return
+    sessions = sorted(set(nifty.index.date), reverse=True)[:5]
+    session = st.selectbox("Session", sessions, format_func=lambda d: d.strftime("%a %d-%b-%Y"), key="sc_session")
+    now = datetime.now(IST).replace(tzinfo=None)
+    weights = fetch_nifty_top7_weights()[0]
+    oi_rows = _sc_oi_rows(session.strftime("%Y-%m-%d"), db_source)
+
+    latest = min(now.replace(minute=now.minute // 15 * 15, second=0, microsecond=0),
+                 datetime.combine(session, dtime(15, 30)))
+    if latest >= datetime.combine(session, dtime(9, 30)):
+        cur = _sc_reading(candles, oi_rows, weights, latest)
+        c1, c2, c3 = st.columns(3)
+        c1.metric(f"Score at {latest:%H:%M}", "--" if cur["total"] is None else f"{cur['total']:+.1f}")
+        c2.metric("Bias", cur["bias"])
+        c3.metric("Weight with data", f"{cur['coverage']} / 100")
+        if cur["note"]:
+            st.caption(cur["note"])
+
+    rows, previous = [], []
+    for t in SC_TIMES:
+        at = datetime.combine(session, t)
+        if at > now:
+            break
+        r = _sc_reading(candles, oi_rows, weights, at)
+        score = r["total"]
+        change = "--" if score is None or not previous else f"{score - previous[-1]:+.1f}"
+        rows.append({
+            "Time": f"{t:%H:%M}", "Spot": "--" if r["spot"] is None else f"{r['spot']:,.2f}",
+            **{k: "--" if v is None else f"{v:+.1f}" for k, v in r["points"].items()},
+            "Total": "--" if score is None else f"{score:+.1f}", "Bias": r["bias"], "Change": change,
+            "Verdict": "--" if score is None else _sc_verdict(score, previous), "Note": r["note"],
+        })
+        if score is not None:
+            previous.append(score)
+
+    st.markdown("#### Hourly bias tracker")
+    if not rows:
+        st.info("The first hourly reading appears at 10:15.")
+    else:
+        table = pd.DataFrame(rows)
+        shade = lambda v: ("background-color:#DCFCE7;color:#15803D" if "bullish" in v else
+                           "background-color:#FEE2E2;color:#B91C1C" if "bearish" in v else "")
+        st.dataframe(table.style.map(shade, subset=["Bias"]), hide_index=True, width="stretch")
+        st.download_button("Download this day (CSV)", table.to_csv(index=False),
+                           file_name=f"nifty_scorecard_{session}.csv", mime="text/csv", key="sc_csv")
+    if not oi_rows:
+        st.warning("No saved OI readings for this session, so OI and PCR are left out of the score.")
+    st.caption("Factor columns are weighted points: " + ", ".join(f"{k} {v}" for k, v in SC_WEIGHTS.items())
+               + ". Missing factors (--) are left out and the total is rescaled to 100. "
+               "Judgment-based weights, not backtested.")
+
+
 def render_auto_refresh_watchdog(every_sec):
     """
     Safety net for browsers (e.g. Edge sleeping tabs) that pause Streamlit's timer or drop the
@@ -5130,8 +5473,8 @@ def run_streamlit_ui():
 
     # Top Title & Page Tabs
     st.title("NSE & MCX Options Trending OI Analytics", icon=":material/analytics:", anchor=False)
-    tab_nse, tab_stocks, tab_mcx = st.tabs(
-        ["📈 Index Dashboard", "📊 Stocks", "🪙 MCX Commodities Option Chain (Hourly)"],
+    tab_nse, tab_stocks, tab_mcx, tab_score = st.tabs(
+        ["📈 Index Dashboard", "📊 Stocks", "🪙 MCX Commodities Option Chain (Hourly)", "🧮 Scorecard"],
         on_change="rerun",
         key="main_tabs",
     )
@@ -5270,9 +5613,22 @@ def run_streamlit_ui():
                 for exp_type, _, heading in EXPIRY_TYPES:
                     recs = oi_records[exp_type]
                     df_oi = build_trending_oi_df(recs, timeframe)
+                    expiry_text = ""
                     if not df_oi.empty:
-                        snap.append(f"{heading} ({symbol}, {target_date}, {timeframe})\n" + df_oi.to_string(index=False))
-                    st.markdown(f"### {heading}")
+                        expiry = pd.to_datetime(df_oi["Expiry Date"].iloc[0], format="%Y-%m-%d", errors="coerce")
+                        expiry_text = f" · {expiry:%d-%b-%Y}" if pd.notna(expiry) else ""
+                        df_oi = df_oi.drop(columns=["Expiry Date"])
+                        if symbol == "NIFTY":  # show quantity, not lots
+                            df_oi["Total CE OI"] *= NIFTY_LOT_SIZE
+                            df_oi["Total PE OI"] *= NIFTY_LOT_SIZE
+                            df_oi["Diff in OI"] = [format_diff_symbol(v) for v in df_oi["Total PE OI"] - df_oi["Total CE OI"]]
+                        text_df = df_oi
+                        if exp_type == "current_week":
+                            text_df = df_oi.assign(Strength=[f"{oi_strength(c, p):+.0f}%" for c, p in
+                                                             zip(df_oi["Total CE OI"], df_oi["Total PE OI"])])
+                        snap.append(f"{heading}{expiry_text} ({symbol}, {target_date}, {timeframe})\n"
+                                    + text_df.to_string(index=False))
+                    st.markdown(f"### {heading}{expiry_text}")
                     if same_expiry and exp_type in ("next_week", "current_month"):
                         note = (f"Next Week and Current Month expiries are the same ({same_expiry}), "
                                 "so both tables show the same contract.")
@@ -5281,11 +5637,12 @@ def run_streamlit_ui():
                     if df_oi.empty:
                         st.info(f"No records available yet for {exp_type.replace('_', ' ')} ({symbol} on {target_date}).")
                     elif exp_type == "current_week":
-                        st.markdown(trending_oi_html(df_oi), unsafe_allow_html=True)
+                        breaks = nifty_breaks_for(df_oi, target_date) if symbol == "NIFTY" else None
+                        st.markdown(trending_oi_html(df_oi, breaks), unsafe_allow_html=True)
                     else:
                         st.dataframe(
                             style_trending_oi_table(df_oi),
-                            column_config=oi_col_cfg,
+                            column_config={k: v for k, v in oi_col_cfg.items() if k in df_oi.columns},
                             width="stretch",
                             hide_index=True,
                             row_height=38,
@@ -5345,6 +5702,20 @@ def run_streamlit_ui():
                 _stocks_auto_refresh_fragment()
             else:
                 _render_stock_panels()
+                render_auto_refresh_watchdog(None)
+
+    if tab_score.open:
+        with tab_score:
+            score_refresh_sec = max(60, st.session_state.get("ui_refresh_choice", 30) or 60)
+            if hasattr(st, "fragment"):
+                @st.fragment(run_every=score_refresh_sec)
+                def _score_auto_refresh_fragment():
+                    render_scorecard()
+                    render_auto_refresh_watchdog(score_refresh_sec)
+
+                _score_auto_refresh_fragment()
+            else:
+                render_scorecard()
                 render_auto_refresh_watchdog(None)
 
     if tab_mcx.open:
